@@ -53,6 +53,89 @@ def test_get_main_window_gives_up_after_timeout(fake_ax, monkeypatch):
         wa.get_main_window(app, timeout=0)
 
 
+def test_get_main_window_on_another_space_uses_ax_main_window(fake_ax):
+    main = make_main_window([], current_chat="Alice")
+    app = make_app(main)
+    # On another Space WeChat lists no windows but still answers AXMainWindow.
+    app.attrs["AXWindows"] = []
+    app.attrs["AXMainWindow"] = main
+    assert wa.get_main_window(app, timeout=0) is main
+    assert wa.get_current_chat_name(app) == "Alice"
+
+
+def test_get_main_window_ignores_a_dialog_reported_as_main_window(fake_ax):
+    dialog = FakeElement(role="AXWindow", subrole="AXDialog", title="")
+    app = make_app(make_main_window([]))
+    app.attrs["AXWindows"] = []
+    app.attrs["AXMainWindow"] = dialog
+    with pytest.raises(RuntimeError, match="main WeChat window"):
+        wa.get_main_window(app, timeout=0)
+
+
+class _TextBox(FakeElement):
+    pass
+
+
+def _patch_text_writes(monkeypatch, accept):
+    calls = []
+
+    def set_value(element, attribute, value):
+        calls.append(("set", value))
+        if accept(len([c for c in calls if c[0] == "set"])):
+            element.value = value
+            return 0
+        return -25200
+
+    monkeypatch.setattr(wa, "AXUIElementSetAttributeValue", set_value)
+    monkeypatch.setattr(wa, "AXUIElementPerformAction", lambda el, action: calls.append(("action", action)) or 0)
+    monkeypatch.setattr(wa, "activate_wechat", lambda: calls.append(("activate", None)))
+    monkeypatch.setattr(wa, "click_element_center", lambda el: calls.append(("click", None)))
+    monkeypatch.setattr(wa, "paste_text", lambda text: calls.append(("paste", text)))
+    monkeypatch.setattr(wa.time, "sleep", lambda seconds: None)
+    return calls
+
+
+def test_set_text_value_writes_in_the_background(fake_ax, monkeypatch):
+    box = _TextBox(role="AXTextArea", value="")
+    calls = _patch_text_writes(monkeypatch, accept=lambda n: True)
+    assert wa.set_text_value(box, "你好") is True
+    # One Accessibility write: no raise, no activation, no click, no paste.
+    assert calls == [("set", "你好")]
+
+
+def test_set_text_value_takes_the_foreground_before_clicking(fake_ax, monkeypatch):
+    box = _TextBox(role="AXTextArea", value="")
+    calls = _patch_text_writes(monkeypatch, accept=lambda n: False)
+    assert wa.set_text_value(box, "你好") is False
+    kinds = [kind for kind, _ in calls]
+    assert kinds == ["set", "action", "set", "activate", "click", "paste"]
+    # Without the click fallback nothing synthetic happens at all.
+    calls.clear()
+    assert wa.set_text_value(box, "你好", click_fallback=False) is False
+    assert "activate" not in [k for k, _ in calls] and "click" not in [k for k, _ in calls]
+
+
+def test_ensure_chats_tab_takes_the_foreground_before_clicking_the_tab(fake_ax, monkeypatch):
+    session_list = FakeElement(role="AXList", identifier="session_list")
+    tab = FakeElement(role="AXButton", title="WeChat", position=(410.0, 300.0), size=(60.0, 36.0))
+    main = FakeElement(
+        role="AXWindow", subrole="AXStandardWindow", title="WeChat",
+        position=(410.0, 204.0), size=(1044.0, 823.0), children=[tab],
+    )
+    app = make_app(main)
+    order = []
+    monkeypatch.setattr(wa, "activate_wechat", lambda: order.append("activate"))
+
+    def click(element):
+        order.append("click")
+        main.children.append(session_list)
+
+    monkeypatch.setattr(wa, "click_element_center", click)
+    monkeypatch.setattr(wa.time, "sleep", lambda seconds: None)
+    assert wa.ensure_chats_tab(app) is main
+    assert order == ["activate", "click"]
+
+
 def test_get_current_chat_name_uses_name_label(fake_ax, monkeypatch):
     main = make_main_window([], current_chat="Alice")
     app = make_app(main)

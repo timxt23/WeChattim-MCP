@@ -125,3 +125,18 @@ def test_open_target_chat_reads_title_without_activating(monkeypatch):
     monkeypatch.setattr(mcp_server, "get_current_chat_name", lambda ax_app=None: "Alice")
     assert mcp_server._open_target_chat("alice", "fetch_messages_by_chat") is None
     assert seen == [False]
+
+
+def test_ui_session_leaves_the_pointer_alone_after_background_work(monkeypatch):
+    monkeypatch.setattr(mcp_server, "get_frontmost_bundle_id", lambda: "com.example.terminal")
+    monkeypatch.setattr(mcp_server, "get_mouse_location", lambda: (100.0, 200.0))
+    restored = []
+    monkeypatch.setattr(mcp_server, "move_mouse", lambda x, y: restored.append((x, y)))
+    moves = {"n": 0}
+    monkeypatch.setattr(mcp_server, "pointer_move_count", lambda: moves["n"])
+    with mcp_server.ui_session():
+        pass  # read / draft through Accessibility only
+    assert restored == []
+    with mcp_server.ui_session():
+        moves["n"] += 1  # a synthetic click or scroll happened
+    assert restored == [(100.0, 200.0)]

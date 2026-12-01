@@ -232,7 +232,8 @@ def probe_ui(ax_app: Any | None = None, force: bool = False) -> UIProbe:
     probe = UIProbe(checked_at=time.time())
     try:
         if ax_app is None:
-            ax_app = get_wechat_ax_app()
+            # Reading the tree needs no focus; leave the user's app in front.
+            ax_app = get_wechat_ax_app(activate=False)
         main_window = ensure_chats_tab(ax_app)
     except Exception as exc:  # noqa: BLE001
         probe.missing = list(REQUIRED_UI_ELEMENTS)

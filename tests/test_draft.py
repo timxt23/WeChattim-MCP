@@ -18,14 +18,19 @@ class Box:
 @pytest.fixture
 def chat(monkeypatch):
     box = Box()
-    state = {"chat": "Alice", "waits": 0}
+    state = {"chat": "Alice", "waits": 0, "wechat_in_front": False, "activate": []}
+
+    def ax_app(activate=True):
+        state["activate"].append(activate)
+        return object()
 
     def set_value(element, text, click_fallback=True):
         element.value = text
         return True
 
     monkeypatch.setattr(dr, "wait_for_user_idle", lambda: state.__setitem__("waits", state["waits"] + 1))
-    monkeypatch.setattr(dr, "get_wechat_ax_app", lambda: object())
+    monkeypatch.setattr(dr, "is_wechat_frontmost", lambda: state["wechat_in_front"])
+    monkeypatch.setattr(dr, "get_wechat_ax_app", ax_app)
     monkeypatch.setattr(dr, "get_current_chat_name", lambda ax_app=None: state["chat"])
     monkeypatch.setattr(dr, "find_input_field", lambda ax_app: box)
     monkeypatch.setattr(dr, "ax_get", lambda element, attribute: element.value)
@@ -37,7 +42,17 @@ def test_draft_goes_into_the_box_and_is_not_sent(chat):
     box, state = chat
     result = dr.draft_message("你好，报价收到了", expected_chat="alice")
     assert result == {"drafted": True, "sent": False, "chat_name": "Alice", "draft": "你好，报价收到了"}
-    assert box.value == "你好，报价收到了" and state["waits"] == 1
+    assert box.value == "你好，报价收到了"
+    # Background write: WeChat is not brought to the front, and there is
+    # nothing to wait for while the person works in another application.
+    assert state["activate"] == [False] and state["waits"] == 0
+
+
+def test_draft_waits_for_a_pause_when_the_user_is_inside_wechat(chat):
+    box, state = chat
+    state["wechat_in_front"] = True
+    assert dr.draft_message("hi", expected_chat="Alice")["drafted"]
+    assert state["waits"] == 1 and state["activate"] == [False]
 
 
 def test_draft_refuses_the_wrong_chat(chat):

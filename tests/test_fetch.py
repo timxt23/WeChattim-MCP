@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import pytest
+from conftest import FakeElement
 from PIL import Image, ImageDraw
 
+from wechat_mcp import capture as cap
 from wechat_mcp import fetch_messages_by_chat_utils as fm
 
 LIST_ORIGIN = (0.0, 0.0)
@@ -91,3 +94,138 @@ def test_preview_matches_text():
     assert fm.preview_matches_text("wechat-mcp v4 reply test ✅", "wechat-mcp v4 reply test ✅")
     assert not fm.preview_matches_text("[Photo]", "Image")
     assert not fm.preview_matches_text("hello there friend", "completely different")
+
+
+# ---------------------------------------------------------------------------
+# Background reading
+# ---------------------------------------------------------------------------
+
+LIST_FRAME = (0.0, 0.0, float(WIDTH), 600.0)
+
+
+def _row(y, height, text, bubble=True):
+    return FakeElement(
+        role="AXStaticText",
+        identifier=fm.ID_MESSAGE_BUBBLE if bubble else None,
+        title=text,
+        position=(0.0, float(y)),
+        size=(float(WIDTH), float(height)),
+    )
+
+
+def _message_list(rows):
+    return FakeElement(
+        role="AXList", identifier="chat_message_list",
+        position=LIST_FRAME[:2], size=LIST_FRAME[2:], children=rows,
+    )
+
+
+class _Capturer:
+    """Stand-in for MessageAreaCapturer: a blank image, or no capture at all."""
+
+    main_window = FakeElement(role="AXWindow")
+    available = True
+
+    def __init__(self, ax_app, msg_list):
+        self.calls = []
+        _Capturer.last = self
+
+    def capture(self, allow_activate=True):
+        self.calls.append(allow_activate)
+        if not self.available and not allow_activate:
+            raise fm.CaptureUnavailable("no capture")
+        return Image.new("RGB", (WIDTH, 600), (250, 250, 250)), (0.0, 0.0), (float(WIDTH), 600.0)
+
+
+@pytest.fixture
+def background(fake_ax, monkeypatch):
+    state = {"activated": 0, "scrolled": 0, "preview": False}
+    monkeypatch.setattr(fm, "get_wechat_ax_app", lambda activate=True: object())
+    monkeypatch.setattr(fm, "get_current_chat_name", lambda ax_app=None: "Alice")
+    monkeypatch.setattr(fm, "is_group_chat", lambda ax_app: False)
+    monkeypatch.setattr(fm, "MessageAreaCapturer", _Capturer)
+    monkeypatch.setattr(fm, "_preview_matches_last_message", lambda *a: state["preview"])
+    monkeypatch.setattr(fm, "unminimize_window", lambda window: None)
+    monkeypatch.setattr(fm, "get_list_center", lambda el: (10.0, 10.0))
+
+    def activate():
+        state["activated"] += 1
+
+    def scrolled(*args):
+        state["scrolled"] += 1
+
+    monkeypatch.setattr(fm, "activate_wechat", activate)
+    monkeypatch.setattr(fm, "scroll_to_bottom", scrolled)
+    monkeypatch.setattr(fm, "scroll_up_small", scrolled)
+    monkeypatch.setattr(_Capturer, "available", True)
+    return state
+
+
+def _use(monkeypatch, rows):
+    msg_list = _message_list(rows)
+    monkeypatch.setattr(fm, "get_messages_list", lambda ax_app: msg_list)
+    return msg_list
+
+
+def test_history_fits_viewport(fake_ax):
+    short = _message_list([_row(0, 40, "16:10", bubble=False), _row(40, 120, "hello")])
+    assert fm.history_fits_viewport(short)
+    full = _message_list([_row(0, 300, "a"), _row(300, 290, "b")])
+    assert not fm.history_fits_viewport(full)  # reaches the bottom edge: may scroll
+    placeholder = _message_list([_row(0, 0, None), _row(0, 120, "hello")])
+    assert not fm.history_fits_viewport(placeholder)  # an unrendered older row
+    assert not fm.history_fits_viewport(_message_list([]))
+
+
+def test_short_chat_is_read_without_taking_the_foreground(background, monkeypatch):
+    _use(monkeypatch, [_row(0, 40, "16:10", bubble=False), _row(40, 120, "hello"), _row(160, 60, "ok")])
+    rows = fm.fetch_recent_messages(last_n=20)
+    assert [m.text for m in rows] == ["16:10", "hello", "ok"]
+    # Fewer bubbles than requested, yet nothing is activated or scrolled:
+    # the whole history is already in the list.
+    assert background["activated"] == 0 and background["scrolled"] == 0
+    assert _Capturer.last.calls == [False]
+
+
+def test_long_chat_at_newest_message_is_read_in_the_background(background, monkeypatch):
+    _use(monkeypatch, [_row(0, 300, "a"), _row(300, 300, "b")])
+    background["preview"] = True
+    assert [m.text for m in fm.fetch_recent_messages(last_n=2)] == ["a", "b"]
+    assert background["activated"] == 0 and background["scrolled"] == 0
+
+
+def test_long_chat_needing_history_takes_the_foreground(background, monkeypatch):
+    _use(monkeypatch, [_row(0, 300, "a"), _row(300, 300, "b")])
+    background["preview"] = True
+    fm.fetch_recent_messages(last_n=10, max_scrolls=1)
+    assert background["activated"] == 1 and background["scrolled"] >= 1
+
+
+def test_background_read_falls_back_when_the_window_cannot_be_captured(background, monkeypatch):
+    _use(monkeypatch, [_row(0, 40, "16:10", bubble=False), _row(40, 120, "hello")])
+    monkeypatch.setattr(_Capturer, "available", False)
+    rows = fm.fetch_recent_messages(last_n=20, max_scrolls=1)
+    assert [m.text for m in rows] == ["16:10", "hello"]
+    assert background["activated"] == 1
+    assert _Capturer.last.calls[0] is False and True in _Capturer.last.calls
+
+
+def test_find_window_id_falls_back_to_windows_off_screen(monkeypatch):
+    main = {"kCGWindowOwnerPID": 7, "kCGWindowLayer": 0, "kCGWindowNumber": 5770,
+            "kCGWindowBounds": {"X": 992.0, "Y": 33.0, "Width": 736.0, "Height": 1028.0}}
+    popup = {"kCGWindowOwnerPID": 7, "kCGWindowLayer": 0, "kCGWindowNumber": 5762,
+             "kCGWindowBounds": {"X": 724.0, "Y": 324.0, "Width": 280.0, "Height": 380.0}}
+    other = {"kCGWindowOwnerPID": 9, "kCGWindowLayer": 0, "kCGWindowNumber": 1,
+             "kCGWindowBounds": {"X": 0.0, "Y": 0.0, "Width": 1728.0, "Height": 1117.0}}
+    listings = {"on_screen": [other], "all": [popup, main, other]}
+
+    def window_info(options, relative_to):
+        return listings["all" if options == cap.Quartz.kCGWindowListOptionAll else "on_screen"]
+
+    monkeypatch.setattr(cap.Quartz, "CGWindowListCopyWindowInfo", window_info)
+    # WeChat on another Space: nothing of it is on screen.
+    assert cap.find_window_id(7, (992.0, 33.0, 736.0, 1028.0)) == 5770
+    assert cap.find_window_id(7, None) == 5770  # largest window of the process
+    listings["on_screen"] = [other, popup]
+    assert cap.find_window_id(7, None) == 5762  # on-screen windows are preferred
+    assert cap.find_window_id(3, None) is None

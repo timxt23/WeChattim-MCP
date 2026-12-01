@@ -21,6 +21,7 @@ from .wechat_accessibility import (
     find_by_identifier,
     get_current_chat_name,
     get_wechat_ax_app,
+    is_wechat_frontmost,
     set_text_value,
     wait_for_user_idle,
 )
@@ -73,8 +74,12 @@ def draft_message(
     ``replace_existing`` is set. Nothing is ever sent.
     """
     check_draft_text(text)
-    wait_for_user_idle()
-    ax_app = get_wechat_ax_app()
+    # The draft is written through Accessibility, which needs neither
+    # focus nor pointer: WeChat stays where it is. Only when the person
+    # is inside WeChat right now do we wait for a pause in their typing.
+    if is_wechat_frontmost():
+        wait_for_user_idle()
+    ax_app = get_wechat_ax_app(activate=False)
 
     current = get_current_chat_name(ax_app)
     if not chat_names_match(current, expected_chat):

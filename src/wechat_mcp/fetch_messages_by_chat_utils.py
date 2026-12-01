@@ -39,6 +39,7 @@ from .wechat_accessibility import (
     get_wechat_ax_app,
     get_wechat_pid,
     post_scroll,
+    unminimize_window,
 )
 
 ID_MESSAGE_BUBBLE = "chat_bubble_item_view"
@@ -87,6 +88,10 @@ def is_group_chat(ax_app: Any) -> bool:
 # ---------------------------------------------------------------------------
 
 
+class CaptureUnavailable(RuntimeError):
+    """The window cannot be captured without bringing WeChat to the front."""
+
+
 class MessageAreaCapturer:
     """
     Captures the message list region, preferring a window-server capture
@@ -105,7 +110,15 @@ class MessageAreaCapturer:
         except Exception as exc:  # noqa: BLE001
             logger.debug("Could not resolve WeChat window id: %s", exc)
 
-    def capture(self) -> tuple[Image.Image, tuple[float, float], tuple[float, float]]:
+    def capture(
+        self, allow_activate: bool = True
+    ) -> tuple[Image.Image, tuple[float, float], tuple[float, float]]:
+        """
+        Capture the message list. With ``allow_activate=False`` WeChat is
+        never brought to the front: when the window server cannot deliver
+        the window (minimised, no Screen Recording permission) this
+        raises CaptureUnavailable instead of falling back to a screen grab.
+        """
         frame = element_frame(self.msg_list)
         if frame is None:
             raise RuntimeError("Failed to get bounds for WeChat messages list")
@@ -116,13 +129,16 @@ class MessageAreaCapturer:
             if window_frame is not None:
                 image = capture_window_region(self.window_id, window_frame, frame)
             if image is None or looks_blank(image):
-                logger.info(
-                    "Window capture unavailable (Screen Recording permission?); "
-                    "falling back to screen grab"
-                )
-                self.uses_window_capture = False
                 image = None
+                if allow_activate:
+                    logger.info(
+                        "Window capture unavailable (Screen Recording permission?); "
+                        "falling back to screen grab"
+                    )
+                    self.uses_window_capture = False
         if image is None:
+            if not allow_activate:
+                raise CaptureUnavailable("WeChat window cannot be captured in the background")
             activate_wechat()
             time.sleep(0.2)
             image = capture_screen_region(frame)
@@ -408,13 +424,14 @@ def _collect_visible_messages(
     capturer: MessageAreaCapturer,
     group_chat: bool,
     chat_name: str | None,
+    allow_activate: bool = True,
 ) -> list[ChatMessage]:
     """
     Collect the rows currently rendered in the message list, classifying
     message bubbles by sender and marking timestamps / system notices as
     SYSTEM rows.
     """
-    image, list_origin, _ = capturer.capture()
+    image, list_origin, _ = capturer.capture(allow_activate=allow_activate)
     background = estimate_background(image)
 
     visible: list[ChatMessage] = []
@@ -486,6 +503,31 @@ def _preview_matches_last_message(ax_app: Any, chat_name: str | None, last_text:
     return False
 
 
+#: Free space (points) below the last row that proves the list is not scrollable.
+VIEWPORT_SLACK = 40.0
+
+
+def history_fits_viewport(msg_list: Any) -> bool:
+    """
+    True when the whole chat history is rendered inside the message list:
+    every row has a real frame and the last one ends well above the bottom
+    edge. Such a list cannot be scrolled, so there is nothing older to
+    load and nothing newer below.
+    """
+    list_frame = element_frame(msg_list)
+    rows = ax_get(msg_list, kAXChildrenAttribute) or []
+    if list_frame is None or not rows:
+        return False
+    top, bottom = list_frame[1], list_frame[1] + list_frame[3]
+    last_bottom = top
+    for row in rows:
+        frame = element_frame(row)
+        if frame is None or frame[3] <= 0 or frame[1] < top - 1:
+            return False
+        last_bottom = max(last_bottom, frame[1] + frame[3])
+    return last_bottom <= bottom - VIEWPORT_SLACK
+
+
 def _normalize_for_match(text: str) -> str:
     return "".join(ch for ch in text.casefold() if ch.isalnum())
 
@@ -513,9 +555,11 @@ def fetch_recent_messages(
     history spans multiple screens.
 
     Strategy:
-    - Read the rows that are rendered right now. When they already cover
-      ``last_n`` and the session preview confirms the list is at the
-      newest message, return without bringing WeChat to the front.
+    - Read the rows that are rendered right now. When the whole history
+      fits in the list, or the rows already cover ``last_n`` and the
+      session preview confirms the list is at the newest message, return
+      without bringing WeChat to the front. This also works while the
+      window is covered or on another Space.
     - Otherwise activate WeChat, scroll to the bottom, and repeatedly
       scroll upwards in small steps, merging newly revealed older rows at
       the front by aligning on the overlap with already-known rows.
@@ -530,10 +574,20 @@ def fetch_recent_messages(
     capturer = MessageAreaCapturer(ax_app, msg_list)
 
     if allow_background:
-        visible = _collect_visible_messages(msg_list, capturer, group_chat, chat_name)
+        try:
+            visible = _collect_visible_messages(
+                msg_list, capturer, group_chat, chat_name, allow_activate=False
+            )
+        except CaptureUnavailable as exc:
+            logger.info("Background read not possible: %s", exc)
+            visible = []
         bubbles = [m for m in visible if m.sender != "SYSTEM"]
-        if visible and len(bubbles) >= last_n and _preview_matches_last_message(
-            ax_app, chat_name, bubbles[-1].text
+        if visible and (
+            history_fits_viewport(msg_list)
+            or (
+                len(bubbles) >= last_n
+                and _preview_matches_last_message(ax_app, chat_name, bubbles[-1].text)
+            )
         ):
             logger.info(
                 "Fetched %d rows without activating WeChat (requested last_n=%d)",
@@ -542,6 +596,7 @@ def fetch_recent_messages(
             )
             return visible[-last_n:] if len(visible) > last_n else visible
 
+    unminimize_window(capturer.main_window)
     activate_wechat()
     center = get_list_center(msg_list)
     scroll_to_bottom(msg_list, center)

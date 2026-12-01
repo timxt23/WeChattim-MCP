@@ -27,17 +27,7 @@ except Exception:  # noqa: BLE001  pragma: no cover - depends on host setup
     Foundation = None
 
 
-def find_window_id(pid: int, frame: tuple[float, float, float, float] | None) -> int | None:
-    """
-    Return the CGWindowID of the on-screen window owned by ``pid`` whose
-    bounds match ``frame`` (x, y, w, h in points); falls back to the
-    largest window of that process.
-    """
-    options = (
-        Quartz.kCGWindowListOptionOnScreenOnly
-        | Quartz.kCGWindowListExcludeDesktopElements
-    )
-    infos = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or []
+def _match_window(infos, pid: int, frame) -> int | None:
     best_id = None
     best_area = -1.0
     for info in infos:
@@ -57,6 +47,26 @@ def find_window_id(pid: int, frame: tuple[float, float, float, float] | None) ->
             best_area = w * h
             best_id = window_id
     return best_id
+
+
+def find_window_id(pid: int, frame: tuple[float, float, float, float] | None) -> int | None:
+    """
+    Return the CGWindowID of the window owned by ``pid`` whose bounds match
+    ``frame`` (x, y, w, h in points); falls back to the largest window of
+    that process. On-screen windows are preferred; a window on another
+    Space is not "on screen" but can still be captured, so the full
+    window list is consulted when nothing on screen belongs to ``pid``.
+    """
+    on_screen = (
+        Quartz.kCGWindowListOptionOnScreenOnly
+        | Quartz.kCGWindowListExcludeDesktopElements
+    )
+    for options in (on_screen, Quartz.kCGWindowListOptionAll):
+        infos = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or []
+        window_id = _match_window(infos, pid, frame)
+        if window_id is not None:
+            return window_id
+    return None
 
 
 def _cgimage_to_pil(cg_image) -> Image.Image | None:

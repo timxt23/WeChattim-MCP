@@ -267,7 +267,26 @@ def paste_text(text: str) -> None:
             pb.setString_forType_(saved, AppKit.NSPasteboardTypeString)
 
 
+#: How many times this process moved the pointer with synthetic events.
+_pointer_moves = 0
+
+
+def pointer_move_count() -> int:
+    """
+    Number of synthetic pointer moves so far. Callers compare the value
+    before and after an operation to learn whether the pointer has to be
+    put back; a background operation leaves it unchanged.
+    """
+    return _pointer_moves
+
+
+def _note_pointer_move() -> None:
+    global _pointer_moves
+    _pointer_moves += 1
+
+
 def click_at(cx: float, cy: float) -> None:
+    _note_pointer_move()
     event_down = CGEventCreateMouseEvent(
         None, kCGEventLeftMouseDown, CGPoint(cx, cy), 0
     )
@@ -299,6 +318,7 @@ def long_press_element_center(element, hold_seconds: float = 2.2) -> None:
     cx = x + w / 2.0
     cy = y + h / 2.0
 
+    _note_pointer_move()
     event_down = CGEventCreateMouseEvent(
         None, kCGEventLeftMouseDown, CGPoint(cx, cy), 0
     )
@@ -324,6 +344,7 @@ def move_mouse(cx: float, cy: float) -> None:
     the *actual* pointer, not to the event's location, so the pointer must
     be over the list before scrolling it.
     """
+    _note_pointer_move()
     event = CGEventCreateMouseEvent(None, kCGEventMouseMoved, CGPoint(cx, cy), 0)
     CGEventPost(kCGHIDEventTap, event)
 
@@ -351,10 +372,16 @@ def set_text_value(element, text: str, click_fallback: bool = True) -> bool:
     Set the text of an AX text element.
 
     WeChat 4.x accepts AXValue writes on its text areas, which is the
-    fastest and most reliable path. When the write is not reflected in
-    the element's value, fall back to clicking the element and pasting
-    via the clipboard.
+    fastest and most reliable path and needs no focus. When the write is
+    not reflected in the element's value, fall back to bringing WeChat to
+    the front, clicking the element and pasting via the clipboard.
     """
+    # A plain AXValue write works while WeChat is in the background, on
+    # another Space or covered, and moves neither focus nor pointer.
+    err = AXUIElementSetAttributeValue(element, kAXValueAttribute, text)
+    time.sleep(0.15)
+    if err == 0 and ax_get(element, kAXValueAttribute) == text:
+        return True
     AXUIElementPerformAction(element, kAXRaiseAction)
     err = AXUIElementSetAttributeValue(element, kAXValueAttribute, text)
     time.sleep(0.15)
@@ -366,6 +393,9 @@ def set_text_value(element, text: str, click_fallback: bool = True) -> bool:
     )
     if not click_fallback:
         return False
+    # Synthetic clicks land on whatever window is on top: take the
+    # foreground first so the click cannot hit another application.
+    activate_wechat()
     click_element_center(element)
     time.sleep(0.3)
     paste_text(text)
@@ -500,6 +530,14 @@ def get_windows(ax_app: Any) -> list[Any]:
     return list(ax_get(ax_app, kAXWindowsAttribute) or [])
 
 
+def _is_main_window(window: Any) -> bool:
+    if ax_get(window, kAXSubroleAttribute) != "AXStandardWindow":
+        return False
+    if ax_get(window, kAXTitleAttribute) in MAIN_WINDOW_TITLES:
+        return True
+    return find_by_identifier(window, ID_MAIN_SPLITTER) is not None
+
+
 def _find_main_window(ax_app: Any):
     """Return the main WeChat window, or None when it is not there (yet)."""
     windows = get_windows(ax_app)
@@ -513,6 +551,13 @@ def _find_main_window(ax_app: Any):
             return window
     for window in windows:
         if ax_get(window, kAXSubroleAttribute) == "AXStandardWindow":
+            return window
+    # While the window sits on another Space, AXWindows is empty but the
+    # application still answers AXMainWindow, and the tree below it reads
+    # and accepts writes as usual.
+    for attribute in ("AXMainWindow", "AXFocusedWindow"):
+        window = ax_get(ax_app, attribute)
+        if window is not None and _is_main_window(window):
             return window
     return None
 
@@ -535,9 +580,17 @@ def get_main_window(ax_app: Any, timeout: float = MAIN_WINDOW_TIMEOUT):
             return window
         if time.monotonic() >= deadline:
             raise RuntimeError(
-                "Could not find the main WeChat window via Accessibility API"
+                "Could not find the main WeChat window via Accessibility API. "
+                "If WeChat is hidden (Cmd+H) or its window is closed, show the window."
             )
         time.sleep(0.1)
+
+
+def unminimize_window(window: Any) -> None:
+    """Restore a minimised window: it cannot be captured or clicked in the Dock."""
+    if ax_get(window, "AXMinimized"):
+        AXUIElementSetAttributeValue(window, "AXMinimized", False)
+        time.sleep(0.6)
 
 
 def _find_window_by_title(ax_app: Any, title: str):
@@ -621,6 +674,7 @@ def ensure_chats_tab(ax_app: Any, timeout: float = 3.0) -> Any:
 
     tab = dfs(main_window, is_chats_tab)
     if tab is not None:
+        activate_wechat()
         click_element_center(tab)
     elif not _press_menu_item(ax_app, WINDOW_MENU_TITLES, CHATS_MENU_ITEM_TITLES):
         raise RuntimeError("Could not switch WeChat to the Chats tab")

@@ -29,6 +29,7 @@ from .wechat_accessibility import (
     list_session_chats,
     move_mouse,
     open_chat_for_contact,
+    pointer_move_count,
     wait_for_user_idle,
 )
 
@@ -58,7 +59,8 @@ def _restore_focus_enabled() -> bool:
 def ui_session(wait_if_wechat_in_front: bool = True):
     """
     Serialise WeChat automation and, once the tool is done, give the
-    foreground back to whatever application the user was using.
+    foreground back to whatever application the user was using and put
+    the pointer back if the tool moved it.
 
     When the user is already in WeChat, wait until they stop typing before
     doing anything (taking the foreground from another app waits too, see
@@ -67,12 +69,15 @@ def ui_session(wait_if_wechat_in_front: bool = True):
     with _ui_lock:
         previous = get_frontmost_bundle_id()
         pointer = get_mouse_location()
+        pointer_moves = pointer_move_count()
         if wait_if_wechat_in_front and previous == WECHAT_BUNDLE_ID:
             wait_for_user_idle()
         try:
             yield
         finally:
-            if _restore_focus_enabled():
+            # Background work never touches the pointer; putting it "back"
+            # would then yank it from under the user's hand.
+            if _restore_focus_enabled() and pointer_move_count() != pointer_moves:
                 try:
                     move_mouse(*pointer)
                 except Exception as exc:  # noqa: BLE001
