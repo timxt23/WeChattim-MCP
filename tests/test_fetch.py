@@ -57,6 +57,76 @@ def test_classifier_unknown_for_empty_or_offscreen_rows():
     assert fm.classify_sender_for_message(img, LIST_ORIGIN, (0, -300), (WIDTH, 90), bg) == "UNKNOWN"
 
 
+# Geometry measured on WeChat 4.1.15, dark theme, message list 432 points wide:
+# incoming avatar x 20-56, incoming bubble from x 70 (up to 388 for quotes and
+# built-in translations), own bubble up to x 360, own avatar x 373-409.
+REAL_W = 432
+DARK = (30, 30, 31)
+GREY = (44, 44, 44)
+GREEN = (60, 150, 80)
+
+
+def _real(height=200):
+    return Image.new("RGB", (REAL_W, height), DARK)
+
+
+def _detail(img, top=0, height=None):
+    height = img.height if height is None else height
+    return fm.classify_sender_detail(img, LIST_ORIGIN, (0, top), (REAL_W, height), DARK)
+
+
+def test_wide_incoming_quote_is_not_mistaken_for_own_message():
+    img = _real()
+    _bubble(img, (20, 6, 56, 42), (200, 200, 200))   # avatar
+    _bubble(img, (70, 6, 388, 120), GREY)            # reply bubble, almost to the right edge
+    _bubble(img, (70, 126, 356, 190), GREY)          # quoted message
+    assert _detail(img) == ("OTHER", True)
+
+
+def test_wide_incoming_row_with_the_avatar_scrolled_out():
+    # Top of the row is above the viewport: only the bubble is visible.
+    img = _real()
+    _bubble(img, (70, 0, 388, 120), GREY)
+    _bubble(img, (70, 126, 356, 190), GREY)
+    assert _detail(img) == ("OTHER", False)          # content in the gap own bubbles never reach
+    plain = _real()
+    _bubble(plain, (70, 0, 358, 190), GREY)           # ordinary wide bubble, no avatar: undecidable
+    assert _detail(plain) == ("UNKNOWN", False)
+
+
+def test_own_rows_by_avatar_colour_and_alignment():
+    img = _real()
+    _bubble(img, (71, 6, 360, 90), GREEN)
+    _bubble(img, (373, 6, 409, 42), (200, 200, 200))
+    assert _detail(img) == ("ME", True)
+    cut = _real()
+    _bubble(cut, (71, 0, 360, 90), GREEN)             # avatar scrolled out: the green decides
+    assert _detail(cut) == ("ME", False)
+    picture = _real()
+    _bubble(picture, (147, 0, 359, 180), (240, 240, 240))  # own image, right-aligned, no avatar
+    assert _detail(picture) == ("ME", False)
+
+
+def test_incoming_translation_block_below_a_short_bubble():
+    img = _real(140)
+    _bubble(img, (20, 6, 56, 42), (200, 200, 200))
+    _bubble(img, (70, 6, 163, 44), GREY)
+    _bubble(img, (70, 50, 236, 130), GREY)            # "Translated by WeChat" block
+    assert _detail(img) == ("OTHER", True)
+
+
+def test_sender_is_corrected_when_a_cut_off_row_is_seen_whole():
+    known = [fm.ChatMessage("ME", "quote row"), fm.ChatMessage("OTHER", "b", by_avatar=True)]
+    visible = [fm.ChatMessage("OTHER", "older", by_avatar=True),
+               fm.ChatMessage("OTHER", "quote row", by_avatar=True),
+               fm.ChatMessage("UNKNOWN", "b")]
+    fm._refresh_overlap(visible, known)
+    assert [(m.sender, m.by_avatar) for m in known] == [("OTHER", True), ("OTHER", True)]
+    # A weaker sighting never replaces an avatar-based one, and the flag is internal.
+    assert "by_avatar" not in known[0].to_dict()
+    assert fm.ChatMessage("ME", "x") == fm.ChatMessage("ME", "x", by_avatar=True)
+
+
 def test_estimate_background_uses_dominant_colour():
     img = _canvas((250, 250, 250))
     _bubble(img, (70, 20, 320, 90), (238, 238, 240))
@@ -124,6 +194,7 @@ class _Capturer:
     """Stand-in for MessageAreaCapturer: a blank image, or no capture at all."""
 
     main_window = FakeElement(role="AXWindow")
+    window_id = None
     available = True
 
     def __init__(self, ax_app, msg_list):

@@ -69,6 +69,14 @@ def find_window_id(pid: int, frame: tuple[float, float, float, float] | None) ->
     return None
 
 
+def window_is_on_screen(window_id: int) -> bool:
+    """False while the window is on another Space, minimised or hidden."""
+    infos = Quartz.CGWindowListCopyWindowInfo(
+        Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID
+    ) or []
+    return any(int(info.get(Quartz.kCGWindowNumber, -1)) == window_id for info in infos)
+
+
 def _cgimage_to_pil(cg_image) -> Image.Image | None:
     if cg_image is None:
         return None
