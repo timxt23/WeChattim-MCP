@@ -30,7 +30,7 @@ WECHAT_BUNDLE_ID = "com.tencent.xinWeChat"
 
 #: WeChat for Mac versions the Accessibility flows were verified against.
 #: Extend this list after re-testing a new release (see docs/detailed-guide.md).
-TESTED_WECHAT_VERSIONS: tuple[str, ...] = ("4.1.13",)
+TESTED_WECHAT_VERSIONS: tuple[str, ...] = ("4.1.13", "4.1.15")
 
 #: Major.minor series that share the same UI structure as the tested builds.
 TESTED_WECHAT_SERIES: tuple[str, ...] = ("4.1",)

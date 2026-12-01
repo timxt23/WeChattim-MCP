@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from conftest import FakeElement, make_app, make_main_window, session_item
 
 from wechat_mcp import wechat_accessibility as wa
@@ -34,6 +35,22 @@ def test_get_main_window_prefers_standard_window_over_search_dialog(fake_ax):
     # The dialog is listed first, as WeChat does while searching.
     app.attrs["AXWindows"] = [dialog, main]
     assert wa.get_main_window(app) is main
+
+
+def test_get_main_window_waits_for_window_to_reappear(fake_ax, monkeypatch):
+    main = make_main_window([])
+    app = make_app(main)
+    polls = iter([[], [], [main]])
+    monkeypatch.setattr(wa, "get_windows", lambda ax_app: next(polls))
+    monkeypatch.setattr(wa.time, "sleep", lambda seconds: None)
+    assert wa.get_main_window(app) is main
+
+
+def test_get_main_window_gives_up_after_timeout(fake_ax, monkeypatch):
+    app = make_app(make_main_window([]))
+    app.attrs["AXWindows"] = []
+    with pytest.raises(RuntimeError, match="main WeChat window"):
+        wa.get_main_window(app, timeout=0)
 
 
 def test_get_current_chat_name_uses_name_label(fake_ax, monkeypatch):

@@ -68,6 +68,8 @@ from .logging_config import logger
 WECHAT_BUNDLE_ID = "com.tencent.xinWeChat"
 
 MAIN_WINDOW_TITLES = ("WeChat", "Weixin", "微信")
+#: Seconds to wait for the main window to reappear after activation.
+MAIN_WINDOW_TIMEOUT = 3.0
 SEARCH_FIELD_TITLES = ("Search", "搜索")
 CHATS_TAB_TITLES = ("WeChat", "Weixin", "微信", "Chats")
 WINDOW_MENU_TITLES = ("Window", "窗口")
@@ -498,14 +500,8 @@ def get_windows(ax_app: Any) -> list[Any]:
     return list(ax_get(ax_app, kAXWindowsAttribute) or [])
 
 
-def get_main_window(ax_app: Any):
-    """
-    Return the main WeChat window.
-
-    Prefers a standard window whose title is "WeChat"/"微信"; falls back
-    to whichever window hosts the main splitter view. Other windows
-    (search popover, "Add Contacts", ...) are never returned.
-    """
+def _find_main_window(ax_app: Any):
+    """Return the main WeChat window, or None when it is not there (yet)."""
     windows = get_windows(ax_app)
     for window in windows:
         title = ax_get(window, kAXTitleAttribute)
@@ -518,7 +514,30 @@ def get_main_window(ax_app: Any):
     for window in windows:
         if ax_get(window, kAXSubroleAttribute) == "AXStandardWindow":
             return window
-    raise RuntimeError("Could not find the main WeChat window via Accessibility API")
+    return None
+
+
+def get_main_window(ax_app: Any, timeout: float = MAIN_WINDOW_TIMEOUT):
+    """
+    Return the main WeChat window.
+
+    Prefers a standard window whose title is "WeChat"/"微信"; falls back
+    to whichever window hosts the main splitter view. Other windows
+    (search popover, "Add Contacts", ...) are never returned.
+
+    When the window was closed, activating WeChat reopens it, but only
+    after a moment; poll for up to ``timeout`` seconds before giving up.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        window = _find_main_window(ax_app)
+        if window is not None:
+            return window
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                "Could not find the main WeChat window via Accessibility API"
+            )
+        time.sleep(0.1)
 
 
 def _find_window_by_title(ax_app: Any, title: str):
