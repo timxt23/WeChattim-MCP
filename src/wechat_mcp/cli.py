@@ -3,7 +3,8 @@ Command line front end for the WeChat automation, meant for shell scripts
 and skills (for example the ``wechat-automation`` Claude skill).
 
 Every subcommand prints one JSON document on stdout and exits non-zero
-when the operation failed (``error`` in the result, or ``sent`` false).
+when the operation failed (``error`` in the result). There is no "send":
+``draft`` puts text into the input box and the person sends it in WeChat.
 Use ``--text`` for a human readable rendering.
 """
 
@@ -29,11 +30,7 @@ def _quiet_console(verbose: bool) -> None:
 
 def _failed(result: Any) -> bool:
     if isinstance(result, dict):
-        if result.get("error"):
-            return True
-        if "sent" in result and result.get("sent") is False and result.get("reply_message"):
-            return True
-        return False
+        return bool(result.get("error"))
     if isinstance(result, list):
         return any(isinstance(row, dict) and row.get("error") for row in result)
     return False
@@ -110,12 +107,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("chat")
     p.add_argument("-n", "--last", type=int, default=20)
 
-    p = sub.add_parser("send", help="send a message to a chat")
+    p = sub.add_parser("draft", help="put text into a chat's input box WITHOUT sending")
     p.add_argument("chat")
-    p.add_argument("message", nargs="*", help="message text (or use --stdin)")
-    p.add_argument("--stdin", action="store_true", help="read the message from stdin")
+    p.add_argument("message", nargs="*", help="draft text (or use --stdin)")
+    p.add_argument("--stdin", action="store_true", help="read the draft from stdin")
+    p.add_argument("--replace", action="store_true", help="overwrite text already in the input box")
 
-    p = sub.add_parser("open", help="open a chat without sending")
+    p = sub.add_parser("open", help="open a chat")
     p.add_argument("chat")
 
     p = sub.add_parser("chats", help="list sidebar chats")
@@ -125,17 +123,6 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("current", help="name of the open chat")
     sub.add_parser("check", help="WeChat version / UI compatibility report")
 
-    p = sub.add_parser("moment", help="publish a text-only Moments post")
-    p.add_argument("content", nargs="+")
-    p.add_argument("--draft", action="store_true", help="fill the composer but do not post")
-
-    p = sub.add_parser("add-contact", help="send a friend request by WeChat ID")
-    p.add_argument("wechat_id")
-    p.add_argument("--message", dest="friending_msg")
-    p.add_argument("--remark")
-    p.add_argument("--privacy", choices=["all", "chats_only"], default="all")
-    p.add_argument("--hide-my-posts", action="store_true")
-    p.add_argument("--hide-their-posts", action="store_true")
     return parser
 
 
@@ -149,14 +136,14 @@ def run(argv: list[str] | None = None) -> int:
     result: Any
     if args.command == "fetch":
         result = server.fetch_messages_by_chat(args.chat, last_n=args.last)
-    elif args.command == "send":
-        message = sys.stdin.read() if args.stdin else " ".join(args.message)
+    elif args.command == "draft":
+        message = sys.stdin.read().rstrip("\n") if args.stdin else " ".join(args.message)
         if not message.strip():
-            print(json.dumps({"error": "empty message"}))
+            print(json.dumps({"error": "empty draft"}))
             return 2
-        result = server.reply_to_messages_by_chat(args.chat, message)
+        result = server.draft_reply(args.chat, message, replace_existing=args.replace)
     elif args.command == "open":
-        result = server.reply_to_messages_by_chat(args.chat, None)
+        result = server.open_chat(args.chat)
     elif args.command == "chats":
         result = server.list_chats(max_chats=args.max, scroll=not args.no_scroll)
     elif args.command == "current":
@@ -165,17 +152,6 @@ def run(argv: list[str] | None = None) -> int:
         result = {"current_chat": get_current_chat_name(get_wechat_ax_app(activate=False))}
     elif args.command == "check":
         result = server.check_wechat_compatibility(refresh=True)
-    elif args.command == "moment":
-        result = server.publish_moment_without_media(" ".join(args.content), publish=not args.draft)
-    elif args.command == "add-contact":
-        result = server.add_contact_by_wechat_id(
-            args.wechat_id,
-            friending_msg=args.friending_msg,
-            remark=args.remark,
-            privacy=args.privacy,
-            hide_my_posts=args.hide_my_posts,
-            hide_their_posts=args.hide_their_posts,
-        )
     else:  # pragma: no cover
         return 2
 

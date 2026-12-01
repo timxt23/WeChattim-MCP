@@ -5,9 +5,9 @@ from wechat_mcp import cli
 
 def test_failed_detection():
     assert cli._failed({"error": "boom"})
-    assert cli._failed({"sent": False, "reply_message": "hi"})
-    assert not cli._failed({"sent": False, "reply_message": None})  # plain "open"
-    assert not cli._failed({"sent": True})
+    assert cli._failed({"drafted": False, "sent": False, "error": "input box not empty"})
+    assert not cli._failed({"drafted": True, "sent": False})
+    assert not cli._failed({"opened": True})
     assert cli._failed([{"error": "no match"}])
     assert not cli._failed([{"sender": "ME", "text": "x"}])
 
@@ -32,12 +32,21 @@ def test_render_chats_and_errors():
         {"chats": [{"name": "Alice", "preview": "yo", "time": "16:00", "muted": True}], "current_chat": "Bob"},
     )
     assert "Alice (muted): yo" in out and "current chat: Bob" in out
-    out = cli._render_text("send", {"error": "nope", "diagnostics": {"hints": ["update?"]}})
+    out = cli._render_text("draft", {"error": "nope", "diagnostics": {"hints": ["update?"]}})
     assert out.startswith("ERROR: nope") and "hint: update?" in out
 
 
 def test_parser_subcommands():
-    args = cli.build_parser().parse_args(["--text", "send", "Alice", "hello", "world"])
-    assert args.command == "send" and args.message == ["hello", "world"] and args.text
+    args = cli.build_parser().parse_args(["--text", "draft", "Alice", "hello", "world"])
+    assert args.command == "draft" and args.message == ["hello", "world"] and args.text
+    assert not args.replace
     args = cli.build_parser().parse_args(["chats", "--no-scroll", "--max", "5"])
     assert args.no_scroll and args.max == 5
+
+
+def test_parser_has_no_send_moment_or_add_contact():
+    import pytest
+
+    for gone in ("send", "moment", "add-contact"):
+        with pytest.raises(SystemExit):
+            cli.build_parser().parse_args([gone, "x"])

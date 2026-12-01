@@ -1,3 +1,5 @@
+> **Draft-only fork:** the `auto-replier` sub-agent described below has been removed, and the server has no send tool. The remaining four sub-agents only read chats.
+
 # WeChat-MCP 子代理使用指南
 
 本项目包含 5 个专门为 WeChat-MCP 设计的智能子代理（Sub-agents），帮助用户更高效地管理和使用微信聊天功能。

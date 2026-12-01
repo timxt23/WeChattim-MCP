@@ -43,9 +43,9 @@ ENV_ACKNOWLEDGED_VERSIONS = "WECHAT_MCP_ACKNOWLEDGED_VERSIONS"
 #: needs each one. Probed on the Chats tab of the main window.
 REQUIRED_UI_ELEMENTS: dict[str, str] = {
     "session_list": "list_chats / opening chats from the sidebar",
-    "search_field": "opening chats via search / add_contact_by_wechat_id",
+    "search_field": "opening chats via search",
     "chat_message_list": "fetch_messages_by_chat",
-    "chat_input_field": "reply_to_messages_by_chat",
+    "chat_input_field": "draft_reply",
     "current_chat_name_label": "detecting the open chat",
 }
 

@@ -1,6 +1,6 @@
 [project]
 name = "wechat-mcp-server"
-version = "0.3.0"
+version = "0.3.0+draftonly.1"
 description = "WeChat MCP server for reading and replying to messages via macOS Accessibility APIs (WeChat 4.x)"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -29,7 +29,7 @@ dependencies = [
     "pyobjc>=12.1",
     "pyobjc-framework-applicationservices>=12.1",
     "pillow>=10.0.0",
-    "mcp[cli]>=1.0.0",
+    "mcp[cli]>=1.20,<2",
 ]
 
 [project.urls]

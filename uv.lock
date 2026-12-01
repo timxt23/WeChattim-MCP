@@ -3473,7 +3473,7 @@ wheels = [
 
 [[package]]
 name = "wechat-mcp-server"
-version = "0.3.0"
+version = "0.3.0+draftonly.1"
 source = { editable = "." }
 dependencies = [
     { name = "mcp", extra = ["cli"] },
@@ -3489,7 +3489,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "mcp", extras = ["cli"], specifier = ">=1.0.0" },
+    { name = "mcp", extras = ["cli"], specifier = ">=1.20,<2" },
     { name = "pillow", specifier = ">=10.0.0" },
     { name = "pyobjc", specifier = ">=12.1" },
     { name = "pyobjc-framework-applicationservices", specifier = ">=12.1" },

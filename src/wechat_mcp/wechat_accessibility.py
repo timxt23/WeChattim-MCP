@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -115,7 +116,6 @@ SEARCH_PLACEHOLDER_HEADERS = (
 
 KEYCODE_A = 0
 KEYCODE_V = 9
-KEYCODE_RETURN = 36
 KEYCODE_ESCAPE = 53
 
 
@@ -243,22 +243,26 @@ def press_escape() -> None:
     send_key_with_modifiers(KEYCODE_ESCAPE, 0)
 
 
-def press_return() -> None:
-    send_key_with_modifiers(KEYCODE_RETURN, 0)
-
-
 def paste_text(text: str) -> None:
     """
     Put ``text`` on the general pasteboard and press Command+A then
-    Command+V so it replaces the content of the focused text field.
+    Command+V so it replaces the content of the focused text field. The
+    text that was on the pasteboard before is put back afterwards.
     """
     pb = AppKit.NSPasteboard.generalPasteboard()
+    saved = pb.stringForType_(AppKit.NSPasteboardTypeString)
     pb.clearContents()
     pb.setString_forType_(text, AppKit.NSPasteboardTypeString)
-    time.sleep(0.1)
-    send_key_with_modifiers(KEYCODE_A, kCGEventFlagMaskCommand)
-    time.sleep(0.05)
-    send_key_with_modifiers(KEYCODE_V, kCGEventFlagMaskCommand)
+    try:
+        time.sleep(0.1)
+        send_key_with_modifiers(KEYCODE_A, kCGEventFlagMaskCommand)
+        time.sleep(0.05)
+        send_key_with_modifiers(KEYCODE_V, kCGEventFlagMaskCommand)
+        time.sleep(0.4)
+    finally:
+        pb.clearContents()
+        if isinstance(saved, str):
+            pb.setString_forType_(saved, AppKit.NSPasteboardTypeString)
 
 
 def click_at(cx: float, cy: float) -> None:
@@ -429,10 +433,48 @@ def activate_bundle(bundle_id: str, timeout: float = 1.5) -> bool:
     return get_frontmost_bundle_id() == bundle_id
 
 
+ENV_IDLE_SECONDS = "WECHAT_MCP_IDLE_SECONDS"
+DEFAULT_IDLE_SECONDS = 2.0
+
+
+def seconds_since_user_input() -> float:
+    """Seconds since the last real keyboard / mouse event."""
+    return float(
+        Quartz.CGEventSourceSecondsSinceLastEventType(
+            Quartz.kCGEventSourceStateHIDSystemState, Quartz.kCGAnyInputEventType
+        )
+    )
+
+
+def wait_for_user_idle(timeout: float = 60.0) -> None:
+    """
+    Block until nobody has touched the keyboard or mouse for
+    WECHAT_MCP_IDLE_SECONDS (default 2; 0 disables the check), so that
+    synthetic clicks and keys never mix with what the person is typing.
+    """
+    try:
+        required = float(os.getenv(ENV_IDLE_SECONDS, DEFAULT_IDLE_SECONDS))
+    except ValueError:
+        required = DEFAULT_IDLE_SECONDS
+    if required <= 0:
+        return
+    end = time.time() + timeout
+    while True:
+        if seconds_since_user_input() >= required:
+            return
+        if time.time() >= end:
+            raise RuntimeError(
+                "The keyboard or mouse is in use; not taking control of WeChat. "
+                "Try again when the user has stopped typing."
+            )
+        time.sleep(0.25)
+
+
 def activate_wechat() -> None:
     """Bring WeChat to the foreground so synthetic input reaches it."""
     if is_wechat_frontmost():
         return
+    wait_for_user_idle()
     if activate_bundle(WECHAT_BUNDLE_ID):
         logger.info("Activated WeChat")
     else:
