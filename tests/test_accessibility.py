@@ -37,20 +37,11 @@ def test_get_main_window_prefers_standard_window_over_search_dialog(fake_ax):
     assert wa.get_main_window(app) is main
 
 
-def test_get_main_window_waits_for_window_to_reappear(fake_ax, monkeypatch):
-    main = make_main_window([])
-    app = make_app(main)
-    polls = iter([[], [], [main]])
-    monkeypatch.setattr(wa, "get_windows", lambda ax_app: next(polls))
-    monkeypatch.setattr(wa.time, "sleep", lambda seconds: None)
-    assert wa.get_main_window(app) is main
-
-
-def test_get_main_window_gives_up_after_timeout(fake_ax, monkeypatch):
+def test_get_main_window_fails_at_once_without_a_window(fake_ax):
     app = make_app(make_main_window([]))
     app.attrs["AXWindows"] = []
     with pytest.raises(RuntimeError, match="main WeChat window"):
-        wa.get_main_window(app, timeout=0)
+        wa.get_main_window(app)
 
 
 def test_get_main_window_on_another_space_uses_ax_main_window(fake_ax):
@@ -59,7 +50,7 @@ def test_get_main_window_on_another_space_uses_ax_main_window(fake_ax):
     # On another Space WeChat lists no windows but still answers AXMainWindow.
     app.attrs["AXWindows"] = []
     app.attrs["AXMainWindow"] = main
-    assert wa.get_main_window(app, timeout=0) is main
+    assert wa.get_main_window(app) is main
     assert wa.get_current_chat_name(app) == "Alice"
 
 
@@ -69,19 +60,60 @@ def test_get_main_window_ignores_a_dialog_reported_as_main_window(fake_ax):
     app.attrs["AXWindows"] = []
     app.attrs["AXMainWindow"] = dialog
     with pytest.raises(RuntimeError, match="main WeChat window"):
-        wa.get_main_window(app, timeout=0)
+        wa.get_main_window(app)
 
 
-class _TextBox(FakeElement):
-    pass
+def _activation(monkeypatch, *, frontmost=False, on_screen, window):
+    """Run activate_wechat against scripted answers; returns what it did."""
+    app = make_app(window) if window is not None else FakeElement(role="AXApplication")
+    did = {"activated": 0, "restored": [], "slept": []}
+    polls = iter(on_screen)
+    monkeypatch.setattr(wa, "is_wechat_frontmost", lambda: frontmost)
+    monkeypatch.setattr(wa, "wait_for_user_idle", lambda: None)
+    monkeypatch.setattr(wa, "get_wechat_pid", lambda: 7)
+    monkeypatch.setattr(wa, "AXUIElementCreateApplication", lambda pid: app)
+    monkeypatch.setattr(wa, "_on_screen_window_pids", lambda: [7] if next(polls) else [9])
+    monkeypatch.setattr(
+        wa, "AXUIElementSetAttributeValue",
+        lambda el, attribute, value: did["restored"].append((attribute, value)) or 0,
+    )
+    monkeypatch.setattr(wa, "activate_bundle", lambda bundle: did.__setitem__("activated", did["activated"] + 1) or True)
+    monkeypatch.setattr(wa.time, "sleep", did["slept"].append)
+    wa.activate_wechat()
+    return did
 
 
-def _patch_text_writes(monkeypatch, accept):
+def test_activate_wechat_does_nothing_when_already_in_front(fake_ax, monkeypatch):
+    did = _activation(monkeypatch, frontmost=True, on_screen=[], window=make_main_window([]))
+    assert did == {"activated": 0, "restored": [], "slept": []}
+
+
+def test_activate_wechat_does_not_wait_for_a_window_that_is_already_visible(fake_ax, monkeypatch):
+    did = _activation(monkeypatch, on_screen=[True], window=make_main_window([]))
+    assert did == {"activated": 1, "restored": [], "slept": []}
+
+
+def test_activate_wechat_waits_for_a_window_coming_from_another_space(fake_ax, monkeypatch):
+    # Not on screen before activation, then two polls until it has slid in.
+    did = _activation(monkeypatch, on_screen=[False, False, True], window=make_main_window([]))
+    assert did["activated"] == 1 and did["restored"] == []
+    assert did["slept"] == [0.05, wa.WINDOW_SETTLE_SECONDS]
+
+
+def test_activate_wechat_restores_a_minimised_window(fake_ax, monkeypatch):
+    window = make_main_window([])
+    window.attrs["AXMinimized"] = True
+    did = _activation(monkeypatch, on_screen=[False, True], window=window)
+    assert did["restored"] == [("AXMinimized", False)]
+    assert did["slept"] == [wa.WINDOW_SETTLE_SECONDS]
+
+
+def _patch_text_writes(monkeypatch, accepted: bool):
     calls = []
 
     def set_value(element, attribute, value):
         calls.append(("set", value))
-        if accept(len([c for c in calls if c[0] == "set"])):
+        if accepted:
             element.value = value
             return 0
         return -25200
@@ -96,16 +128,16 @@ def _patch_text_writes(monkeypatch, accept):
 
 
 def test_set_text_value_writes_in_the_background(fake_ax, monkeypatch):
-    box = _TextBox(role="AXTextArea", value="")
-    calls = _patch_text_writes(monkeypatch, accept=lambda n: True)
+    box = FakeElement(role="AXTextArea", value="")
+    calls = _patch_text_writes(monkeypatch, accepted=True)
     assert wa.set_text_value(box, "你好") is True
     # One Accessibility write: no raise, no activation, no click, no paste.
     assert calls == [("set", "你好")]
 
 
 def test_set_text_value_takes_the_foreground_before_clicking(fake_ax, monkeypatch):
-    box = _TextBox(role="AXTextArea", value="")
-    calls = _patch_text_writes(monkeypatch, accept=lambda n: False)
+    box = FakeElement(role="AXTextArea", value="")
+    calls = _patch_text_writes(monkeypatch, accepted=False)
     assert wa.set_text_value(box, "你好") is False
     kinds = [kind for kind, _ in calls]
     assert kinds == ["set", "action", "set", "activate", "click", "paste"]
@@ -113,6 +145,17 @@ def test_set_text_value_takes_the_foreground_before_clicking(fake_ax, monkeypatc
     calls.clear()
     assert wa.set_text_value(box, "你好", click_fallback=False) is False
     assert "activate" not in [k for k, _ in calls] and "click" not in [k for k, _ in calls]
+
+
+def test_synthetic_mouse_events_are_all_counted(monkeypatch):
+    posted = []
+    monkeypatch.setattr(wa, "CGEventPost", lambda tap, event: posted.append(event))
+    monkeypatch.setattr(wa, "CGEventCreateMouseEvent", lambda source, kind, point, button: kind)
+    before = wa.pointer_move_count()
+    wa.click_at(10.0, 20.0)
+    wa.move_mouse(30.0, 40.0)
+    assert posted == [wa.kCGEventLeftMouseDown, wa.kCGEventLeftMouseUp, wa.kCGEventMouseMoved]
+    assert wa.pointer_move_count() - before == 3
 
 
 def test_ensure_chats_tab_takes_the_foreground_before_clicking_the_tab(fake_ax, monkeypatch):

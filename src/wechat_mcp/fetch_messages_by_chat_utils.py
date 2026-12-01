@@ -18,7 +18,6 @@ from .capture import (
     capture_screen_region,
     capture_window_region,
     find_window_id,
-    window_is_on_screen,
     looks_blank,
     recognize_text,
 )
@@ -40,7 +39,6 @@ from .wechat_accessibility import (
     get_wechat_ax_app,
     get_wechat_pid,
     post_scroll,
-    unminimize_window,
 )
 
 ID_MESSAGE_BUBBLE = "chat_bubble_item_view"
@@ -125,21 +123,22 @@ class MessageAreaCapturer:
             raise RuntimeError("Failed to get bounds for WeChat messages list")
         x, y, w, h = frame
         image: Image.Image | None = None
-        if self.uses_window_capture and self.window_id is not None:
+        window_capture = self.uses_window_capture and self.window_id is not None
+        if window_capture:
             window_frame = element_frame(self.main_window)
             if window_frame is not None:
                 image = capture_window_region(self.window_id, window_frame, frame)
-            if image is None or looks_blank(image):
+            if image is not None and looks_blank(image):
                 image = None
-                if allow_activate:
-                    logger.info(
-                        "Window capture unavailable (Screen Recording permission?); "
-                        "falling back to screen grab"
-                    )
-                    self.uses_window_capture = False
         if image is None:
             if not allow_activate:
                 raise CaptureUnavailable("WeChat window cannot be captured in the background")
+            if window_capture:
+                logger.info(
+                    "Window capture unavailable (Screen Recording permission?); "
+                    "falling back to screen grab"
+                )
+                self.uses_window_capture = False
             activate_wechat()
             time.sleep(0.2)
             image = capture_screen_region(frame)
@@ -227,32 +226,28 @@ def estimate_background(image) -> tuple[int, int, int]:
     return counter.most_common(1)[0][0]
 
 
-def _is_background(pixel, background, tolerance: int = 6) -> bool:
-    return (
-        abs(pixel[0] - background[0]) <= tolerance
-        and abs(pixel[1] - background[1]) <= tolerance
-        and abs(pixel[2] - background[2]) <= tolerance
-    )
-
-
 def _is_wechat_green(pixel) -> bool:
     r, g, b = pixel
     return g > 90 and g > r + 25 and g > b + 25
 
 
-#: Incoming avatars sit left of this x (points from the list's left edge);
-#: bubbles of either side start to the right of it.
+# Sender geometry, in points from the nearest edge of the message list.
+# Measured on WeChat 4.1.15: incoming avatar 20-56 from the left, bubbles
+# of either side from 70; own bubbles end 72 before the right edge, the
+# own avatar spans 59-23 before it, and the widest incoming bubbles
+# (quotes, built-in translations) end 44 before it.
+
+#: Incoming avatars sit within this distance of the left edge.
 AVATAR_ZONE_LEFT = 60
-#: Own avatars reach into the last points before the scrollbar strip.
-#: Incoming bubbles, even the widest (quotes, built-in translations), end
-#: before this zone.
-AVATAR_ZONE_RIGHT = 30
+#: Own avatars reach into this distance of the right edge; incoming
+#: bubbles, even the widest, end before it.
+AVATAR_ZONE_RIGHT = 40
 #: An avatar is a solid square; anything smaller in a zone is not one.
 AVATAR_MIN_SIZE = 10
-#: Own bubbles end ``72`` points before the right edge and the own avatar
-#: starts ``59`` points before it. Content in the gap between the two can
-#: only belong to a wide incoming bubble.
-OWN_BUBBLE_GAP = (66, 61)
+#: Strip between the end of own bubbles and the own avatar, as distances
+#: from the right edge. Content there can only be a wide incoming bubble.
+OWN_BUBBLE_GAP_START = 66
+OWN_BUBBLE_GAP_END = 61
 
 
 def _foreground_mask(image, background, tolerance: int = 6):
@@ -314,59 +309,44 @@ def classify_sender_detail(
     x_start = SCROLLBAR_MARGIN_LEFT
     x_end = max(x_start + 1, width - SCROLLBAR_MARGIN_RIGHT)
 
-    row = image.crop((x_start, rel_top, x_end, rel_bottom))
+    row = image.crop((0, rel_top, width, rel_bottom))
     mask = _foreground_mask(row, background)
-    row_w, row_h = mask.size
+    height = mask.height
 
-    left_avatar = _has_block(mask, (0, 0, AVATAR_ZONE_LEFT - x_start, row_h))
-    right_avatar = _has_block(mask, (row_w - AVATAR_ZONE_RIGHT, 0, row_w, row_h))
+    left_avatar = _has_block(mask, (x_start, 0, AVATAR_ZONE_LEFT, height))
+    right_avatar = _has_block(mask, (width - AVATAR_ZONE_RIGHT, 0, x_end, height))
     if left_avatar and not right_avatar:
         return "OTHER", True
     if right_avatar and not left_avatar:
         return "ME", True
 
-    bbox = mask.getbbox()
-    non_background = mask.histogram()[255]
-    if bbox is None or non_background < 20:
+    content = mask.crop((x_start, 0, x_end, height))
+    bbox = content.getbbox()
+    if bbox is None or content.histogram()[255] < 20:
         return "UNKNOWN", False
 
-    pixels = row.load()
+    pixels, foreground = row.load(), mask.load()
     sampled = green = 0
     for index in range(5):
-        y = int(row_h * (index + 1) / 6)
-        for x in range(row_w):
-            pixel = pixels[x, y]
-            if _is_background(pixel, background):
-                continue
-            sampled += 1
-            if _is_wechat_green(pixel):
-                green += 1
+        y = int(height * (index + 1) / 6)
+        for x in range(x_start, x_end):
+            if foreground[x, y]:
+                sampled += 1
+                green += _is_wechat_green(pixels[x, y])
     if sampled and green >= sampled * 0.25:
         return "ME", False
 
-    gap_left = width - OWN_BUBBLE_GAP[0] - x_start
-    gap_right = width - OWN_BUBBLE_GAP[1] - x_start
-    if 0 < gap_left < gap_right <= row_w and mask.crop((gap_left, 0, gap_right, row_h)).getbbox():
+    gap = (width - OWN_BUBBLE_GAP_START, 0, width - OWN_BUBBLE_GAP_END, height)
+    if mask.crop(gap).getbbox():
         return "OTHER", False
 
     left_margin = bbox[0]
-    right_margin = row_w - bbox[2]
+    right_margin = content.width - bbox[2]
     if left_margin + 15 < right_margin:
         return "OTHER", False
     if right_margin + 15 < left_margin:
         return "ME", False
     return "UNKNOWN", False
-
-
-def classify_sender_for_message(
-    image,
-    list_origin,
-    message_pos,
-    message_size,
-    background: tuple[int, int, int] | None = None,
-) -> SenderLabel:
-    """Sender of a message row; see ``classify_sender_detail``."""
-    return classify_sender_detail(image, list_origin, message_pos, message_size, background)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -533,35 +513,41 @@ def _collect_visible_messages(
 
 def _merge_older(visible: list[ChatMessage], messages: list[ChatMessage]) -> list[ChatMessage]:
     """
-    Return the rows of ``visible`` that precede the already-known
-    ``messages`` by finding the longest overlap between the tail of
-    ``visible`` and the head of ``messages``.
+    Align ``visible`` with the already-known ``messages`` on the longest
+    overlap between the tail of ``visible`` and the head of ``messages``,
+    and return the rows of ``visible`` that precede the known ones.
+
+    Rows in the overlap are being seen again after scrolling. When the
+    earlier sighting had no avatar in view (the row was cut off by the top
+    of the list) and this one has, ``messages`` takes the row from this one.
     """
     visible_texts = [m.text for m in visible]
     known_texts = [m.text for m in messages]
-    max_k = min(len(visible_texts), len(known_texts))
-    for k in range(max_k, 0, -1):
-        if visible_texts[-k:] == known_texts[:k]:
-            return visible[: len(visible) - k]
-    return visible
+    overlap = next(
+        (
+            k
+            for k in range(min(len(visible_texts), len(known_texts)), 0, -1)
+            if visible_texts[-k:] == known_texts[:k]
+        ),
+        0,
+    )
+    older = visible[: len(visible) - overlap]
+    for index, seen in enumerate(visible[len(older) :]):
+        if seen.by_avatar and not messages[index].by_avatar:
+            messages[index] = seen
+    return older
 
 
-def _refresh_overlap(visible: list[ChatMessage], messages: list[ChatMessage]) -> None:
+def _oldest_sender_is_settled(rows: list[ChatMessage], last_n: int) -> bool:
     """
-    Rows seen again after scrolling: when the earlier sighting had no
-    avatar in view (the row was cut off by the top of the list) and this
-    one has, take the sender from this one.
+    Whether the oldest of the last ``last_n`` rows has a sender that can be
+    trusted. The topmost row of a view is usually cut off with its avatar
+    out of sight; it is settled once the next view shows it whole, or once
+    it falls outside the rows asked for.
     """
-    visible_texts = [m.text for m in visible]
-    known_texts = [m.text for m in messages]
-    for k in range(min(len(visible_texts), len(known_texts)), 0, -1):
-        if visible_texts[-k:] != known_texts[:k]:
-            continue
-        for offset in range(k):
-            seen = visible[len(visible) - k + offset]
-            if seen.by_avatar and not messages[offset].by_avatar:
-                messages[offset] = seen
-        return
+    if len(rows) > last_n:
+        return True
+    return bool(rows) and (rows[0].sender == "SYSTEM" or rows[0].by_avatar)
 
 
 def _preview_matches_last_message(ax_app: Any, chat_name: str | None, last_text: str) -> bool:
@@ -627,6 +613,43 @@ def preview_matches_text(preview: str, bubble_text: str) -> bool:
     return p[-tail:] in b or b[-tail:] in p or b[:10] in p
 
 
+def _read_in_background(
+    ax_app: Any,
+    msg_list: Any,
+    capturer: MessageAreaCapturer,
+    group_chat: bool,
+    chat_name: str | None,
+    last_n: int,
+) -> list[ChatMessage] | None:
+    """
+    The last ``last_n`` rows when they can be read without bringing WeChat
+    to the front, or None when the list has to be scrolled.
+    """
+    fits = history_fits_viewport(msg_list)
+    # Cheap test first: collecting rows costs a window capture, and OCR in
+    # group chats, which is wasted when the list has to be scrolled anyway.
+    if not fits and len(ax_get(msg_list, kAXChildrenAttribute) or []) < last_n:
+        return None
+    try:
+        visible = _collect_visible_messages(
+            msg_list, capturer, group_chat, chat_name, allow_activate=False
+        )
+    except CaptureUnavailable as exc:
+        logger.info("Background read not possible: %s", exc)
+        return None
+    if not visible:
+        return None
+    if not fits:
+        bubbles = [m for m in visible if m.sender != "SYSTEM"]
+        if (
+            len(bubbles) < last_n
+            or not _oldest_sender_is_settled(visible, last_n)
+            or not _preview_matches_last_message(ax_app, chat_name, bubbles[-1].text)
+        ):
+            return None
+    return visible[-last_n:]
+
+
 def fetch_recent_messages(
     last_n: int = 100,
     max_scrolls: int | None = None,
@@ -656,38 +679,16 @@ def fetch_recent_messages(
     capturer = MessageAreaCapturer(ax_app, msg_list)
 
     if allow_background:
-        try:
-            visible = _collect_visible_messages(
-                msg_list, capturer, group_chat, chat_name, allow_activate=False
-            )
-        except CaptureUnavailable as exc:
-            logger.info("Background read not possible: %s", exc)
-            visible = []
-        bubbles = [m for m in visible if m.sender != "SYSTEM"]
-        if visible and (
-            history_fits_viewport(msg_list)
-            or (
-                len(bubbles) >= last_n
-                and _preview_matches_last_message(ax_app, chat_name, bubbles[-1].text)
-            )
-        ):
+        rows = _read_in_background(ax_app, msg_list, capturer, group_chat, chat_name, last_n)
+        if rows is not None:
             logger.info(
                 "Fetched %d rows without activating WeChat (requested last_n=%d)",
-                len(visible),
+                len(rows),
                 last_n,
             )
-            return visible[-last_n:] if len(visible) > last_n else visible
+            return rows
 
-    unminimize_window(capturer.main_window)
-    was_on_screen = capturer.window_id is None or window_is_on_screen(capturer.window_id)
     activate_wechat()
-    if not was_on_screen:
-        # Coming from another Space: scroll events posted during the
-        # switch animation are lost, and the list never reaches the bottom.
-        end = time.time() + 3.0
-        while time.time() < end and not window_is_on_screen(capturer.window_id):
-            time.sleep(0.05)
-        time.sleep(0.7)
     center = get_list_center(msg_list)
     scroll_to_bottom(msg_list, center)
 
@@ -703,7 +704,6 @@ def fetch_recent_messages(
         if not messages:
             messages = visible
         else:
-            _refresh_overlap(visible, messages)
             new_older = _merge_older(visible, messages)
             if new_older:
                 messages = new_older + messages
@@ -713,9 +713,7 @@ def fetch_recent_messages(
                 if no_new_counter >= 5:
                     break
 
-        # One row more than asked for: the topmost row of a view is usually
-        # cut off, and its sender is only settled by the next view.
-        if len(messages) > last_n:
+        if len(messages) >= last_n and _oldest_sender_is_settled(messages, last_n):
             break
 
         scroll_up_small(center)
@@ -724,8 +722,7 @@ def fetch_recent_messages(
         if max_scrolls is not None and scrolls >= max_scrolls:
             break
 
-    if len(messages) > last_n:
-        messages = messages[-last_n:]
+    messages = messages[-last_n:]
 
     logger.info(
         "Fetched %d rows from current chat (requested last_n=%d)",

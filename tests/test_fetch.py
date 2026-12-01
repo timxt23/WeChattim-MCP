@@ -11,8 +11,12 @@ LIST_ORIGIN = (0.0, 0.0)
 WIDTH, HEIGHT = 740, 200
 
 
-def _canvas(background):
-    return Image.new("RGB", (WIDTH, HEIGHT), background)
+def _canvas(background, size=(WIDTH, HEIGHT)):
+    return Image.new("RGB", size, background)
+
+
+def _sender(img, top, background):
+    return fm.classify_sender_detail(img, LIST_ORIGIN, (0, top), (WIDTH, 90), background)[0]
 
 
 def _bubble(image, box, colour):
@@ -26,8 +30,8 @@ def test_classifier_light_theme_other_and_me():
     _bubble(img, (70, 20, 320, 90), (238, 238, 240))  # grey bubble left
     _bubble(img, (400, 110, 700, 180), (149, 236, 105))  # green bubble right
     _bubble(img, (704, 110, 736, 146), (40, 40, 40))  # avatar right
-    assert fm.classify_sender_for_message(img, LIST_ORIGIN, (0, 10), (WIDTH, 90), bg) == "OTHER"
-    assert fm.classify_sender_for_message(img, LIST_ORIGIN, (0, 100), (WIDTH, 90), bg) == "ME"
+    assert _sender(img, 10, bg) == "OTHER"
+    assert _sender(img, 100, bg) == "ME"
 
 
 def test_classifier_dark_theme():
@@ -37,8 +41,8 @@ def test_classifier_dark_theme():
     _bubble(img, (70, 20, 320, 90), (44, 44, 44))
     _bubble(img, (400, 110, 700, 180), (60, 150, 80))
     _bubble(img, (704, 110, 736, 146), (200, 200, 200))
-    assert fm.classify_sender_for_message(img, LIST_ORIGIN, (0, 10), (WIDTH, 90), bg) == "OTHER"
-    assert fm.classify_sender_for_message(img, LIST_ORIGIN, (0, 100), (WIDTH, 90), bg) == "ME"
+    assert _sender(img, 10, bg) == "OTHER"
+    assert _sender(img, 100, bg) == "ME"
 
 
 def test_classifier_ignores_overlay_scrollbar():
@@ -47,14 +51,14 @@ def test_classifier_ignores_overlay_scrollbar():
     _bubble(img, (20, 20, 56, 56), (40, 40, 40))
     _bubble(img, (70, 20, 320, 90), (238, 238, 240))
     ImageDraw.Draw(img).rectangle((733, 0, 737, HEIGHT), fill=(180, 180, 180))  # scrollbar
-    assert fm.classify_sender_for_message(img, LIST_ORIGIN, (0, 10), (WIDTH, 90), bg) == "OTHER"
+    assert _sender(img, 10, bg) == "OTHER"
 
 
 def test_classifier_unknown_for_empty_or_offscreen_rows():
     bg = (250, 250, 250)
     img = _canvas(bg)
-    assert fm.classify_sender_for_message(img, LIST_ORIGIN, (0, 10), (WIDTH, 90), bg) == "UNKNOWN"
-    assert fm.classify_sender_for_message(img, LIST_ORIGIN, (0, -300), (WIDTH, 90), bg) == "UNKNOWN"
+    assert _sender(img, 10, bg) == "UNKNOWN"
+    assert _sender(img, -300, bg) == "UNKNOWN"
 
 
 # Geometry measured on WeChat 4.1.15, dark theme, message list 432 points wide:
@@ -67,7 +71,7 @@ GREEN = (60, 150, 80)
 
 
 def _real(height=200):
-    return Image.new("RGB", (REAL_W, height), DARK)
+    return _canvas(DARK, (REAL_W, height))
 
 
 def _detail(img, top=0, height=None):
@@ -120,11 +124,24 @@ def test_sender_is_corrected_when_a_cut_off_row_is_seen_whole():
     visible = [fm.ChatMessage("OTHER", "older", by_avatar=True),
                fm.ChatMessage("OTHER", "quote row", by_avatar=True),
                fm.ChatMessage("UNKNOWN", "b")]
-    fm._refresh_overlap(visible, known)
+    assert [m.text for m in fm._merge_older(visible, known)] == ["older"]
+    # The row first seen cut off takes the sender of the whole sighting; a
+    # weaker sighting never replaces an avatar-based one.
     assert [(m.sender, m.by_avatar) for m in known] == [("OTHER", True), ("OTHER", True)]
-    # A weaker sighting never replaces an avatar-based one, and the flag is internal.
+    # The flag is internal.
     assert "by_avatar" not in known[0].to_dict()
     assert fm.ChatMessage("ME", "x") == fm.ChatMessage("ME", "x", by_avatar=True)
+
+
+def test_oldest_returned_row_must_have_a_settled_sender():
+    cut_off = fm.ChatMessage("UNKNOWN", "a")
+    whole = fm.ChatMessage("OTHER", "b", by_avatar=True)
+    stamp = fm.ChatMessage("SYSTEM", "16:10", kind="system")
+    assert not fm._oldest_sender_is_settled([cut_off, whole], last_n=2)
+    assert fm._oldest_sender_is_settled([cut_off, whole], last_n=1)  # the cut-off row is not returned
+    assert fm._oldest_sender_is_settled([whole, cut_off], last_n=2)
+    assert fm._oldest_sender_is_settled([stamp, whole], last_n=2)     # timestamps have no sender
+    assert not fm._oldest_sender_is_settled([], last_n=2)
 
 
 def test_estimate_background_uses_dominant_colour():
@@ -216,7 +233,6 @@ def background(fake_ax, monkeypatch):
     monkeypatch.setattr(fm, "is_group_chat", lambda ax_app: False)
     monkeypatch.setattr(fm, "MessageAreaCapturer", _Capturer)
     monkeypatch.setattr(fm, "_preview_matches_last_message", lambda *a: state["preview"])
-    monkeypatch.setattr(fm, "unminimize_window", lambda window: None)
     monkeypatch.setattr(fm, "get_list_center", lambda el: (10.0, 10.0))
 
     def activate():
@@ -228,7 +244,6 @@ def background(fake_ax, monkeypatch):
     monkeypatch.setattr(fm, "activate_wechat", activate)
     monkeypatch.setattr(fm, "scroll_to_bottom", scrolled)
     monkeypatch.setattr(fm, "scroll_up_small", scrolled)
-    monkeypatch.setattr(_Capturer, "available", True)
     return state
 
 
@@ -261,8 +276,24 @@ def test_short_chat_is_read_without_taking_the_foreground(background, monkeypatc
 def test_long_chat_at_newest_message_is_read_in_the_background(background, monkeypatch):
     _use(monkeypatch, [_row(0, 300, "a"), _row(300, 300, "b")])
     background["preview"] = True
-    assert [m.text for m in fm.fetch_recent_messages(last_n=2)] == ["a", "b"]
+    assert [m.text for m in fm.fetch_recent_messages(last_n=1)] == ["b"]
     assert background["activated"] == 0 and background["scrolled"] == 0
+
+
+def test_background_read_is_not_attempted_when_the_list_must_be_scrolled(background, monkeypatch):
+    _use(monkeypatch, [_row(0, 300, "a"), _row(300, 300, "b")])
+    background["preview"] = True
+    fm.fetch_recent_messages(last_n=10, max_scrolls=1)
+    # Two rows cannot cover ten: no capture is spent on a background attempt.
+    assert False not in _Capturer.last.calls
+
+
+def test_unsettled_top_row_is_not_returned_from_the_background(background, monkeypatch):
+    # Exactly as many rows as asked for, the top one without an avatar in view.
+    _use(monkeypatch, [_row(0, 300, "a"), _row(300, 300, "b")])
+    background["preview"] = True
+    fm.fetch_recent_messages(last_n=2, max_scrolls=1)
+    assert background["activated"] == 1
 
 
 def test_long_chat_needing_history_takes_the_foreground(background, monkeypatch):
@@ -299,4 +330,7 @@ def test_find_window_id_falls_back_to_windows_off_screen(monkeypatch):
     assert cap.find_window_id(7, None) == 5770  # largest window of the process
     listings["on_screen"] = [other, popup]
     assert cap.find_window_id(7, None) == 5762  # on-screen windows are preferred
+    # Main window on another Space while a small WeChat window is on this one:
+    # the window that matches the frame wins over the one that is merely visible.
+    assert cap.find_window_id(7, (992.0, 33.0, 736.0, 1028.0)) == 5770
     assert cap.find_window_id(3, None) is None

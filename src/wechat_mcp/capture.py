@@ -27,54 +27,54 @@ except Exception:  # noqa: BLE001  pragma: no cover - depends on host setup
     Foundation = None
 
 
-def _match_window(infos, pid: int, frame) -> int | None:
-    best_id = None
-    best_area = -1.0
-    for info in infos:
+def _windows_of(pid: int, options: int) -> list[tuple[int, tuple[float, float, float, float]]]:
+    """(window id, bounds) of the normal windows owned by ``pid``."""
+    windows = []
+    for info in Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or []:
         if int(info.get(Quartz.kCGWindowOwnerPID, -1)) != pid:
             continue
         if int(info.get(Quartz.kCGWindowLayer, 0)) != 0:
             continue
         bounds = info.get(Quartz.kCGWindowBounds) or {}
-        x, y = float(bounds.get("X", 0)), float(bounds.get("Y", 0))
-        w, h = float(bounds.get("Width", 0)), float(bounds.get("Height", 0))
-        window_id = int(info.get(Quartz.kCGWindowNumber))
-        if frame is not None and all(
-            abs(a - b) <= 2 for a, b in zip((x, y, w, h), frame)
-        ):
+        frame = tuple(float(bounds.get(key, 0)) for key in ("X", "Y", "Width", "Height"))
+        windows.append((int(info.get(Quartz.kCGWindowNumber)), frame))
+    return windows
+
+
+def _with_frame(windows, frame) -> int | None:
+    if frame is None:
+        return None
+    for window_id, bounds in windows:
+        if all(abs(a - b) <= 2 for a, b in zip(bounds, frame)):
             return window_id
-        if w * h > best_area:
-            best_area = w * h
-            best_id = window_id
-    return best_id
+    return None
+
+
+def _largest(windows) -> int | None:
+    if not windows:
+        return None
+    return max(windows, key=lambda window: window[1][2] * window[1][3])[0]
 
 
 def find_window_id(pid: int, frame: tuple[float, float, float, float] | None) -> int | None:
     """
     Return the CGWindowID of the window owned by ``pid`` whose bounds match
-    ``frame`` (x, y, w, h in points); falls back to the largest window of
-    that process. On-screen windows are preferred; a window on another
-    Space is not "on screen" but can still be captured, so the full
-    window list is consulted when nothing on screen belongs to ``pid``.
+    ``frame`` (x, y, w, h in points).
+
+    A window on another Space is not "on screen" but can still be
+    captured, so the full window list is consulted too, and a window that
+    matches ``frame`` anywhere wins over a guess. Only without a match
+    does this fall back to the largest window of the process.
     """
-    on_screen = (
-        Quartz.kCGWindowListOptionOnScreenOnly
-        | Quartz.kCGWindowListExcludeDesktopElements
+    on_screen = _windows_of(
+        pid,
+        Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
     )
-    for options in (on_screen, Quartz.kCGWindowListOptionAll):
-        infos = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or []
-        window_id = _match_window(infos, pid, frame)
-        if window_id is not None:
-            return window_id
-    return None
-
-
-def window_is_on_screen(window_id: int) -> bool:
-    """False while the window is on another Space, minimised or hidden."""
-    infos = Quartz.CGWindowListCopyWindowInfo(
-        Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID
-    ) or []
-    return any(int(info.get(Quartz.kCGWindowNumber, -1)) == window_id for info in infos)
+    window_id = _with_frame(on_screen, frame)
+    if window_id is None:
+        everywhere = _windows_of(pid, Quartz.kCGWindowListOptionAll)
+        window_id = _with_frame(everywhere, frame) or _largest(on_screen) or _largest(everywhere)
+    return window_id
 
 
 def _cgimage_to_pil(cg_image) -> Image.Image | None:

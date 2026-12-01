@@ -17,10 +17,13 @@ from ApplicationServices import (
     kAXButtonRole,
     kAXChildrenAttribute,
     kAXIdentifierAttribute,
+    kAXFocusedWindowAttribute,
     kAXListRole,
+    kAXMainWindowAttribute,
     kAXMenuBarRole,
     kAXMenuBarItemRole,
     kAXMenuItemRole,
+    kAXMinimizedAttribute,
     kAXPositionAttribute,
     kAXPressAction,
     kAXRaiseAction,
@@ -68,8 +71,13 @@ from .logging_config import logger
 WECHAT_BUNDLE_ID = "com.tencent.xinWeChat"
 
 MAIN_WINDOW_TITLES = ("WeChat", "Weixin", "微信")
-#: Seconds to wait for the main window to reappear after activation.
-MAIN_WINDOW_TIMEOUT = 3.0
+#: Seconds to wait, after activation, for a main window that was not on
+#: screen: a minimised window is restored and a window on another Space
+#: slides in only after a moment. (A closed window does not come back.)
+WINDOW_READY_TIMEOUT = 3.0
+#: Pause once such a window has appeared. Clicks and scroll events posted
+#: while the Space switch still animates are lost.
+WINDOW_SETTLE_SECONDS = 0.7
 SEARCH_FIELD_TITLES = ("Search", "搜索")
 CHATS_TAB_TITLES = ("WeChat", "Weixin", "微信", "Chats")
 WINDOW_MENU_TITLES = ("Window", "窗口")
@@ -267,32 +275,29 @@ def paste_text(text: str) -> None:
             pb.setString_forType_(saved, AppKit.NSPasteboardTypeString)
 
 
-#: How many times this process moved the pointer with synthetic events.
+#: How many synthetic mouse events this process has posted.
 _pointer_moves = 0
 
 
 def pointer_move_count() -> int:
     """
-    Number of synthetic pointer moves so far. Callers compare the value
+    Number of synthetic mouse events so far. Callers compare the value
     before and after an operation to learn whether the pointer has to be
     put back; a background operation leaves it unchanged.
     """
     return _pointer_moves
 
 
-def _note_pointer_move() -> None:
+def _post_mouse(event_type: int, cx: float, cy: float) -> None:
+    """Every synthetic mouse event goes through here, so the count cannot miss one."""
     global _pointer_moves
     _pointer_moves += 1
+    CGEventPost(kCGHIDEventTap, CGEventCreateMouseEvent(None, event_type, CGPoint(cx, cy), 0))
 
 
 def click_at(cx: float, cy: float) -> None:
-    _note_pointer_move()
-    event_down = CGEventCreateMouseEvent(
-        None, kCGEventLeftMouseDown, CGPoint(cx, cy), 0
-    )
-    event_up = CGEventCreateMouseEvent(None, kCGEventLeftMouseUp, CGPoint(cx, cy), 0)
-    CGEventPost(kCGHIDEventTap, event_down)
-    CGEventPost(kCGHIDEventTap, event_up)
+    _post_mouse(kCGEventLeftMouseDown, cx, cy)
+    _post_mouse(kCGEventLeftMouseUp, cx, cy)
 
 
 def click_element_center(element) -> None:
@@ -318,18 +323,11 @@ def long_press_element_center(element, hold_seconds: float = 2.2) -> None:
     cx = x + w / 2.0
     cy = y + h / 2.0
 
-    _note_pointer_move()
-    event_down = CGEventCreateMouseEvent(
-        None, kCGEventLeftMouseDown, CGPoint(cx, cy), 0
-    )
-    CGEventPost(kCGHIDEventTap, event_down)
+    _post_mouse(kCGEventLeftMouseDown, cx, cy)
     try:
         time.sleep(max(0.0, hold_seconds))
     finally:
-        event_up = CGEventCreateMouseEvent(
-            None, kCGEventLeftMouseUp, CGPoint(cx, cy), 0
-        )
-        CGEventPost(kCGHIDEventTap, event_up)
+        _post_mouse(kCGEventLeftMouseUp, cx, cy)
 
 
 def get_mouse_location() -> tuple[float, float]:
@@ -344,9 +342,7 @@ def move_mouse(cx: float, cy: float) -> None:
     the *actual* pointer, not to the event's location, so the pointer must
     be over the list before scrolling it.
     """
-    _note_pointer_move()
-    event = CGEventCreateMouseEvent(None, kCGEventMouseMoved, CGPoint(cx, cy), 0)
-    CGEventPost(kCGHIDEventTap, event)
+    _post_mouse(kCGEventMouseMoved, cx, cy)
 
 
 def post_scroll(center, delta_lines: int) -> None:
@@ -377,16 +373,15 @@ def set_text_value(element, text: str, click_fallback: bool = True) -> bool:
     the front, clicking the element and pasting via the clipboard.
     """
     # A plain AXValue write works while WeChat is in the background, on
-    # another Space or covered, and moves neither focus nor pointer.
-    err = AXUIElementSetAttributeValue(element, kAXValueAttribute, text)
-    time.sleep(0.15)
-    if err == 0 and ax_get(element, kAXValueAttribute) == text:
-        return True
-    AXUIElementPerformAction(element, kAXRaiseAction)
-    err = AXUIElementSetAttributeValue(element, kAXValueAttribute, text)
-    time.sleep(0.15)
-    if err == 0 and ax_get(element, kAXValueAttribute) == text:
-        return True
+    # another Space or covered, and moves neither focus nor pointer. Only
+    # when it does not stick is the element raised before a second try.
+    for raise_first in (False, True):
+        if raise_first:
+            AXUIElementPerformAction(element, kAXRaiseAction)
+        err = AXUIElementSetAttributeValue(element, kAXValueAttribute, text)
+        time.sleep(0.15)
+        if err == 0 and ax_get(element, kAXValueAttribute) == text:
+            return True
     logger.debug(
         "AX set value did not stick (err=%s); falling back to clipboard paste",
         err,
@@ -421,6 +416,20 @@ def get_wechat_pid() -> int:
     return int(get_wechat_running_app().processIdentifier())
 
 
+def _on_screen_window_pids() -> list[int]:
+    """Owner pids of the normal windows on the current Space, front to back."""
+    options = (
+        Quartz.kCGWindowListOptionOnScreenOnly
+        | Quartz.kCGWindowListExcludeDesktopElements
+    )
+    infos = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or []
+    return [
+        int(info.get(Quartz.kCGWindowOwnerPID, -1))
+        for info in infos
+        if int(info.get(Quartz.kCGWindowLayer, 0)) == 0
+    ]
+
+
 def get_frontmost_bundle_id() -> str | None:
     """
     Bundle id of the application that owns the frontmost normal window.
@@ -429,15 +438,7 @@ def get_frontmost_bundle_id() -> str | None:
     which a plain Python process does not spin, so the window server's
     front-to-back window list is consulted instead.
     """
-    options = (
-        Quartz.kCGWindowListOptionOnScreenOnly
-        | Quartz.kCGWindowListExcludeDesktopElements
-    )
-    infos = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or []
-    for info in infos:
-        if int(info.get(Quartz.kCGWindowLayer, 0)) != 0:
-            continue
-        pid = int(info.get(Quartz.kCGWindowOwnerPID, -1))
+    for pid in _on_screen_window_pids():
         app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
         if app is not None and app.bundleIdentifier():
             return app.bundleIdentifier()
@@ -503,14 +504,31 @@ def wait_for_user_idle(timeout: float = 60.0) -> None:
 
 
 def activate_wechat() -> None:
-    """Bring WeChat to the foreground so synthetic input reaches it."""
+    """
+    Bring WeChat to the foreground with its main window restored, on the
+    current Space and settled, so that synthetic input reaches it.
+    """
     if is_wechat_frontmost():
         return
     wait_for_user_idle()
+    pid = get_wechat_pid()
+    ax_app = AXUIElementCreateApplication(pid)
+    was_on_screen = pid in _on_screen_window_pids()
+    window = _find_main_window(ax_app)
+    if window is not None and ax_get(window, kAXMinimizedAttribute):
+        AXUIElementSetAttributeValue(window, kAXMinimizedAttribute, False)
     if activate_bundle(WECHAT_BUNDLE_ID):
         logger.info("Activated WeChat")
     else:
         logger.warning("WeChat did not become the frontmost application")
+    if was_on_screen:
+        return
+    end = time.time() + WINDOW_READY_TIMEOUT
+    while time.time() < end:
+        if pid in _on_screen_window_pids() and _find_main_window(ax_app) is not None:
+            break
+        time.sleep(0.05)
+    time.sleep(WINDOW_SETTLE_SECONDS)
 
 
 def get_wechat_ax_app(activate: bool = True) -> Any:
@@ -530,17 +548,16 @@ def get_windows(ax_app: Any) -> list[Any]:
     return list(ax_get(ax_app, kAXWindowsAttribute) or [])
 
 
-def _is_main_window(window: Any) -> bool:
-    if ax_get(window, kAXSubroleAttribute) != "AXStandardWindow":
-        return False
-    if ax_get(window, kAXTitleAttribute) in MAIN_WINDOW_TITLES:
-        return True
-    return find_by_identifier(window, ID_MAIN_SPLITTER) is not None
-
-
 def _find_main_window(ax_app: Any):
     """Return the main WeChat window, or None when it is not there (yet)."""
-    windows = get_windows(ax_app)
+    # While the window sits on another Space, AXWindows is empty but the
+    # application still answers AXMainWindow, and the tree below it reads
+    # and accepts writes as usual.
+    windows = get_windows(ax_app) or [
+        window
+        for attribute in (kAXMainWindowAttribute, kAXFocusedWindowAttribute)
+        if (window := ax_get(ax_app, attribute)) is not None
+    ]
     for window in windows:
         title = ax_get(window, kAXTitleAttribute)
         subrole = ax_get(window, kAXSubroleAttribute)
@@ -552,17 +569,10 @@ def _find_main_window(ax_app: Any):
     for window in windows:
         if ax_get(window, kAXSubroleAttribute) == "AXStandardWindow":
             return window
-    # While the window sits on another Space, AXWindows is empty but the
-    # application still answers AXMainWindow, and the tree below it reads
-    # and accepts writes as usual.
-    for attribute in ("AXMainWindow", "AXFocusedWindow"):
-        window = ax_get(ax_app, attribute)
-        if window is not None and _is_main_window(window):
-            return window
     return None
 
 
-def get_main_window(ax_app: Any, timeout: float = MAIN_WINDOW_TIMEOUT):
+def get_main_window(ax_app: Any):
     """
     Return the main WeChat window.
 
@@ -570,27 +580,18 @@ def get_main_window(ax_app: Any, timeout: float = MAIN_WINDOW_TIMEOUT):
     to whichever window hosts the main splitter view. Other windows
     (search popover, "Add Contacts", ...) are never returned.
 
-    When the window was closed, activating WeChat reopens it, but only
-    after a moment; poll for up to ``timeout`` seconds before giving up.
+    There is no waiting here. A window that is minimised or on another
+    Space is found as it is, and ``activate_wechat`` waits for it to come
+    on screen; a window that is closed or hidden (Cmd+H) is not brought
+    back by waiting or by activation.
     """
-    deadline = time.monotonic() + timeout
-    while True:
-        window = _find_main_window(ax_app)
-        if window is not None:
-            return window
-        if time.monotonic() >= deadline:
-            raise RuntimeError(
-                "Could not find the main WeChat window via Accessibility API. "
-                "If WeChat is hidden (Cmd+H) or its window is closed, show the window."
-            )
-        time.sleep(0.1)
-
-
-def unminimize_window(window: Any) -> None:
-    """Restore a minimised window: it cannot be captured or clicked in the Dock."""
-    if ax_get(window, "AXMinimized"):
-        AXUIElementSetAttributeValue(window, "AXMinimized", False)
-        time.sleep(0.6)
+    window = _find_main_window(ax_app)
+    if window is None:
+        raise RuntimeError(
+            "Could not find the main WeChat window via Accessibility API. "
+            "If WeChat is hidden (Cmd+H) or its window is closed, show the window."
+        )
+    return window
 
 
 def _find_window_by_title(ax_app: Any, title: str):
