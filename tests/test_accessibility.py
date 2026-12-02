@@ -26,6 +26,16 @@ def test_parse_session_title_variants():
     assert row.preview == "🙏" and row.time == "Saturday" and row.muted is False
     row = wa.parse_session_title("Empty", "Empty\nWednesday\n")
     assert row.preview is None and row.time == "Wednesday"
+    assert row.unread == 0
+
+
+def test_parse_session_title_reads_the_unread_badge():
+    row = wa.parse_session_title("Alice", "Alice\n[2]\n好的\n10:48\n")
+    assert (row.unread, row.preview, row.time) == (2, "好的", "10:48")
+    assert row.to_dict()["unread"] == 2
+    # A message that only looks like a badge stays a preview.
+    row = wa.parse_session_title("Bob", "Bob\n[3]\n10:48\n")
+    assert (row.unread, row.preview) == (0, "[3]")
 
 
 def test_get_main_window_prefers_standard_window_over_search_dialog(fake_ax):

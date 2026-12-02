@@ -75,6 +75,26 @@ def test_server_exposes_no_way_to_send_or_reach_beyond_chats():
         assert not hasattr(mcp_server, gone)
 
 
+def test_a_busy_user_is_told_apart_from_a_failure(monkeypatch):
+    from wechat_mcp.wechat_accessibility import UserBusy
+
+    _quiet_focus(monkeypatch)
+    monkeypatch.setattr(mcp_server, "failure_context", lambda exc: {})
+
+    def typing(chat_name, tool):
+        raise UserBusy("The keyboard or mouse is in use")
+
+    monkeypatch.setattr(mcp_server, "_open_target_chat", typing)
+    assert mcp_server.open_chat("Alice")["code"] == "busy"
+    assert mcp_server.draft_reply("Alice", "hi")["code"] == "busy"
+
+    def broken(chat_name, tool):
+        raise RuntimeError("Could not find the main WeChat window")
+
+    monkeypatch.setattr(mcp_server, "_open_target_chat", broken)
+    assert "code" not in mcp_server.open_chat("Alice")
+
+
 def test_read_open_chat_does_not_take_the_foreground(monkeypatch):
     # No ui_session: nothing to wait for and nothing to give back.
     monkeypatch.setattr(mcp_server, "wait_for_user_idle", lambda: pytest.fail("waited"))

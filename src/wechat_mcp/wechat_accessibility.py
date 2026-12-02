@@ -240,6 +240,17 @@ def get_list_center(msg_list):
 # ---------------------------------------------------------------------------
 
 
+class UserBusy(RuntimeError):
+    """
+    Nothing is broken, the moment is wrong: the person is typing, or took
+    the foreground away in the middle of an operation. Callers that run
+    unattended tell this from a failure by the type (or by ``code`` in a
+    tool's error result) and try again later.
+    """
+
+    code = "busy"
+
+
 def _require_wechat_in_front() -> None:
     """
     Synthetic clicks, scrolls and keys go to whatever application is in
@@ -250,7 +261,7 @@ def _require_wechat_in_front() -> None:
     Plain pointer moves are exempt: they change nothing anywhere.
     """
     if not is_wechat_frontmost():
-        raise RuntimeError(
+        raise UserBusy(
             "WeChat is not the frontmost application; not sending synthetic input "
             "to another application. Try again."
         )
@@ -516,7 +527,7 @@ def wait_for_user_idle(timeout: float = 60.0) -> None:
         if seconds_since_user_input() >= required:
             return
         if time.time() >= end:
-            raise RuntimeError(
+            raise UserBusy(
                 "The keyboard or mouse is in use; not taking control of WeChat. "
                 "Try again when the user has stopped typing."
             )
@@ -837,6 +848,8 @@ class SessionRow:
     preview: str | None
     time: str | None
     muted: bool
+    #: The number on the unread badge, 0 when there is none.
+    unread: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -844,6 +857,7 @@ class SessionRow:
             "preview": self.preview,
             "time": self.time,
             "muted": self.muted,
+            "unread": self.unread,
         }
 
 
@@ -853,7 +867,8 @@ MUTE_MARKERS = ("Mute Notifications", "消息免打扰")
 def parse_session_title(name: str, title: str | None) -> SessionRow:
     """
     Parse the multi-line AXTitle of a session row. WeChat 4.x renders
-    "<name>\n<preview>\n<time>\n[Mute Notifications\n]".
+    "<name>\n[<unread>]\n<preview>\n<time>\n[Mute Notifications\n]",
+    the unread badge as a line of its own, "[3]", and only when there is one.
     """
     lines = [ln for ln in (title or "").split("\n")]
     # Drop trailing empties.
@@ -862,6 +877,11 @@ def parse_session_title(name: str, title: str | None) -> SessionRow:
     muted = any(ln.strip() in MUTE_MARKERS for ln in lines)
     body = [ln for ln in lines if ln.strip() not in MUTE_MARKERS]
     if body and body[0].strip() == name.strip():
+        body = body[1:]
+    unread = 0
+    # Only with a preview and a time after it: a lone "[3]" is a message.
+    if len(body) >= 3 and (badge := re.fullmatch(r"\[(\d+)\]", body[0].strip())):
+        unread = int(badge[1])
         body = body[1:]
     preview: str | None = None
     when: str | None = None
@@ -875,7 +895,7 @@ def parse_session_title(name: str, title: str | None) -> SessionRow:
             when = candidate
         else:
             preview = candidate
-    return SessionRow(name=name, preview=preview, time=when, muted=muted)
+    return SessionRow(name=name, preview=preview, time=when, muted=muted, unread=unread)
 
 
 def _visible_session_rows(session_list) -> list[tuple[str, Any]]:
