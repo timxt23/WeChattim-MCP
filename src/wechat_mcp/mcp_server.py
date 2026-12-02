@@ -5,9 +5,8 @@ import logging
 import os
 import threading
 from contextlib import contextmanager
+from collections.abc import Callable
 from typing import Any
-
-from mcp.server.fastmcp import FastMCP
 
 from .compat import (
     compatibility_report,
@@ -20,6 +19,7 @@ from .fetch_messages_by_chat_utils import (
     ChatMessage,
     fetch_recent_messages,
     fetch_visible_messages,
+    visible_signature,
 )
 from .logging_config import logger
 from .wechat_accessibility import (
@@ -47,7 +47,31 @@ SERVER_INSTRUCTIONS = (
     "prices, quantities, dates and names in it for them to check."
 )
 
-mcp = FastMCP("WeChat Helper MCP Server (draft-only fork)", instructions=SERVER_INSTRUCTIONS)
+_TOOLS: list[Callable[..., Any]] = []
+
+
+def tool(function: Callable[..., Any]) -> Callable[..., Any]:
+    """
+    Mark a function as a tool of the MCP server.
+
+    The server itself is built on first use (``mcp``). A program that
+    imports this module only to call these functions directly, every few
+    seconds, then does not pay for loading the MCP library each time.
+    """
+    _TOOLS.append(function)
+    return function
+
+
+def __getattr__(name: str) -> Any:
+    if name != "mcp":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from mcp.server.fastmcp import FastMCP
+
+    server = FastMCP("WeChat Helper MCP Server (draft-only fork)", instructions=SERVER_INSTRUCTIONS)
+    for function in _TOOLS:
+        server.tool()(function)
+    globals()["mcp"] = server
+    return server
 
 # WeChat can only be driven by one automation at a time.
 _ui_lock = threading.RLock()
@@ -134,7 +158,7 @@ def _open_target_chat(chat_name: str, tool: str) -> dict[str, Any] | None:
     return None
 
 
-@mcp.tool()
+@tool
 def fetch_messages_by_chat(
     chat_name: str,
     last_n: int = 50,
@@ -204,7 +228,22 @@ def read_open_chat() -> dict[str, Any]:
         return _error_result(exc)
 
 
-@mcp.tool()
+def open_chat_signature() -> dict[str, Any]:
+    """
+    ``signature``: a digest that changes when ``read_open_chat`` would
+    return something else. Not an MCP tool, and cheap: no capture of the
+    window. For a companion window that asks every few seconds, so a
+    failure (WeChat closed, say) is not logged as an error each time.
+    """
+    try:
+        with _ui_lock:
+            return {"signature": visible_signature()}
+    except Exception as exc:
+        logger.debug("open_chat_signature: %s", type(exc).__name__)
+        return _error_result(exc)
+
+
+@tool
 def draft_reply(
     chat_name: str,
     text: str,
@@ -240,7 +279,7 @@ def draft_reply(
         return _error_result(exc, chat_name=chat_name, drafted=False, sent=False)
 
 
-@mcp.tool()
+@tool
 def open_chat(chat_name: str) -> dict[str, Any]:
     """
     Open a chat (contact or group) by its exact name without reading or
@@ -259,7 +298,7 @@ def open_chat(chat_name: str) -> dict[str, Any]:
         return _error_result(exc, chat_name=chat_name, opened=False)
 
 
-@mcp.tool()
+@tool
 def list_chats(max_chats: int = 30, scroll: bool = True) -> dict[str, Any]:
     """
     List the chats in WeChat's left sidebar, most recent first.
@@ -286,7 +325,7 @@ def list_chats(max_chats: int = 30, scroll: bool = True) -> dict[str, Any]:
         return _error_result(exc)
 
 
-@mcp.tool()
+@tool
 def check_wechat_compatibility(refresh: bool = False) -> dict[str, Any]:
     """
     Report whether the installed/running WeChat version is one this
@@ -361,7 +400,7 @@ def main() -> None:
 
     logger.info("Starting WeChat Helper MCP Server (draft-only fork, stdio)")
     _log_startup_compatibility()
-    mcp.run()
+    __getattr__("mcp").run()
 
 
 if __name__ == "__main__":

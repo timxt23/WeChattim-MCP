@@ -418,6 +418,23 @@ def test_visible_rows_are_read_without_activating_or_scrolling(background, monke
     assert _Capturer.last.calls == [False]
 
 
+def test_signature_of_the_open_chat_changes_with_what_a_read_would_return(background, monkeypatch):
+    monkeypatch.setattr(_Capturer, "last", None)
+    _use(monkeypatch, [_row(0, 120, "a"), _row(120, 120, "b")])
+    first = fm.visible_signature()
+    assert first == fm.visible_signature()  # nothing moved: nothing to read again
+    # It needs no picture of the window and takes nothing over.
+    assert _Capturer.last is None
+    assert background["activated"] == 0 and background["scrolled"] == 0
+    _use(monkeypatch, [_row(0, 120, "a"), _row(120, 120, "b"), _row(240, 60, "c")])
+    longer = fm.visible_signature()
+    _use(monkeypatch, [_row(-30, 120, "a"), _row(90, 120, "b"), _row(210, 60, "c")])
+    scrolled = fm.visible_signature()
+    monkeypatch.setattr(fm, "get_current_chat_name", lambda ax_app: "Bob")
+    other_chat = fm.visible_signature()
+    assert len({first, longer, scrolled, other_chat}) == 4
+
+
 def test_visible_rows_need_a_capture(background, monkeypatch):
     _use(monkeypatch, [_row(0, 300, "a")])
     monkeypatch.setattr(_Capturer, "available", False)

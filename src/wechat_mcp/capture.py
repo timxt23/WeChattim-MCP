@@ -22,12 +22,25 @@ from PIL import Image
 
 from .logging_config import logger
 
-try:  # Vision is part of the pyobjc meta package; keep it optional anyway.
-    import Vision  # type: ignore
-    import Foundation  # type: ignore
-except Exception:  # noqa: BLE001  pragma: no cover - depends on host setup
-    Vision = None
-    Foundation = None
+_UNLOADED = object()
+_vision_module: object = _UNLOADED
+
+
+def _vision():
+    """
+    The Vision module, or None when it is not there. Loaded on first use:
+    only group chats need text recognition, and importing Vision costs
+    every start of the process about 80 ms.
+    """
+    global _vision_module
+    if _vision_module is _UNLOADED:
+        try:  # Vision is part of the pyobjc meta package; keep it optional anyway.
+            import Vision  # type: ignore
+
+            _vision_module = Vision
+        except Exception:  # noqa: BLE001  pragma: no cover - depends on host setup
+            _vision_module = None
+    return _vision_module
 
 
 def _windows_of(pid: int, options: int) -> list[tuple[int, tuple[float, float, float, float]]]:
@@ -211,6 +224,7 @@ def recognize_text(
     lines in reading order (top to bottom, left to right). Returns an
     empty list when Vision is unavailable.
     """
+    Vision = _vision()
     if Vision is None:
         return []
     if upscale > 1:

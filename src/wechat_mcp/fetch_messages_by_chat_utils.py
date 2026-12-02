@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 import time
 import unicodedata
@@ -921,6 +922,26 @@ def fetch_recent_messages(
         last_n,
     )
     return _split_parts(messages)
+
+
+def visible_signature() -> str:
+    """
+    A digest of what ``fetch_visible_messages`` would read: the name of the
+    open chat and the rows the list renders, with where they are. While
+    it stays the same, reading again would give the same rows.
+
+    No capture and nothing but Accessibility attributes, so a program
+    that follows the open chat can ask this every few seconds and take a
+    picture of the window only when something has moved.
+    """
+    ax_app = get_wechat_ax_app(activate=False)
+    msg_list = get_messages_list(ax_app)
+    rows = [
+        (element_text(child) or "", element_frame(child))
+        for child in ax_get(msg_list, kAXChildrenAttribute) or []
+    ]
+    seen = repr((get_current_chat_name(ax_app), element_frame(msg_list), rows))
+    return hashlib.sha1(seen.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def fetch_visible_messages() -> tuple[str | None, list[ChatMessage]]:
