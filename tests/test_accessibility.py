@@ -147,8 +147,39 @@ def test_set_text_value_takes_the_foreground_before_clicking(fake_ax, monkeypatc
     assert "activate" not in [k for k, _ in calls] and "click" not in [k for k, _ in calls]
 
 
+def test_synthetic_input_is_refused_unless_wechat_is_in_front(fake_ax, monkeypatch):
+    posted = []
+    monkeypatch.setattr(wa, "CGEventPost", lambda tap, event: posted.append(event))
+    monkeypatch.setattr(wa, "is_wechat_frontmost", lambda: False)
+    for send in (lambda: wa.click_at(10.0, 20.0), lambda: wa.post_scroll((10.0, 20.0), -5),
+                 wa.press_escape, lambda: wa.send_key_with_modifiers(wa.KEYCODE_V, wa.kCGEventFlagMaskCommand),
+                 lambda: wa.long_press_element_center(FakeElement(position=(0.0, 0.0), size=(10.0, 10.0)), 0)):
+        with pytest.raises(RuntimeError, match="not the frontmost"):
+            send()
+    # A paste into the wrong application would replace its content: nothing is sent,
+    # and the clipboard is put back.
+    board = {"text": "what the user copied"}
+    pasteboard = type("Pasteboard", (), {
+        "stringForType_": lambda self, kind: board["text"],
+        "clearContents": lambda self: board.update(text=None),
+        "setString_forType_": lambda self, text, kind: board.update(text=text),
+    })()
+    monkeypatch.setattr(wa, "AppKit", type("AppKit", (), {
+        "NSPasteboard": type("NSPasteboard", (), {"generalPasteboard": staticmethod(lambda: pasteboard)}),
+        "NSPasteboardTypeString": "public.utf8-plain-text"}))
+    monkeypatch.setattr(wa.time, "sleep", lambda seconds: None)
+    with pytest.raises(RuntimeError, match="not the frontmost"):
+        wa.paste_text("draft")
+    assert posted == [] and board["text"] == "what the user copied"
+    # Moving the pointer back to where it was is always allowed.
+    monkeypatch.setattr(wa, "CGEventCreateMouseEvent", lambda source, kind, point, button: kind)
+    wa.move_mouse(1.0, 2.0)
+    assert posted == [wa.kCGEventMouseMoved]
+
+
 def test_synthetic_mouse_events_are_all_counted(monkeypatch):
     posted = []
+    monkeypatch.setattr(wa, "is_wechat_frontmost", lambda: True)
     monkeypatch.setattr(wa, "CGEventPost", lambda tap, event: posted.append(event))
     monkeypatch.setattr(wa, "CGEventCreateMouseEvent", lambda source, kind, point, button: kind)
     before = wa.pointer_move_count()

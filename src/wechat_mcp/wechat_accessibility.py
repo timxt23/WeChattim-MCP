@@ -240,7 +240,24 @@ def get_list_center(msg_list):
 # ---------------------------------------------------------------------------
 
 
+def _require_wechat_in_front() -> None:
+    """
+    Synthetic clicks, scrolls and keys go to whatever application is in
+    front, not to WeChat as such. Every primitive that posts one calls this
+    first, so that a failed activation, or a person who switched windows in
+    the middle of an operation, ends in an error instead of a click, an
+    Escape or a paste (Cmd+A, Cmd+V) landing in another application.
+    Plain pointer moves are exempt: they change nothing anywhere.
+    """
+    if not is_wechat_frontmost():
+        raise RuntimeError(
+            "WeChat is not the frontmost application; not sending synthetic input "
+            "to another application. Try again."
+        )
+
+
 def send_key_with_modifiers(keycode: int, flags: int = 0):
+    _require_wechat_in_front()
     event_down = CGEventCreateKeyboardEvent(None, keycode, True)
     CGEventSetFlags(event_down, flags)
     event_up = CGEventCreateKeyboardEvent(None, keycode, False)
@@ -296,6 +313,7 @@ def _post_mouse(event_type: int, cx: float, cy: float) -> None:
 
 
 def click_at(cx: float, cy: float) -> None:
+    _require_wechat_in_front()
     _post_mouse(kCGEventLeftMouseDown, cx, cy)
     _post_mouse(kCGEventLeftMouseUp, cx, cy)
 
@@ -323,6 +341,7 @@ def long_press_element_center(element, hold_seconds: float = 2.2) -> None:
     cx = x + w / 2.0
     cy = y + h / 2.0
 
+    _require_wechat_in_front()
     _post_mouse(kCGEventLeftMouseDown, cx, cy)
     try:
         time.sleep(max(0.0, hold_seconds))
@@ -354,6 +373,7 @@ def post_scroll(center, delta_lines: int) -> None:
     - Negative delta_lines scrolls towards newer content (downwards in history).
     """
     cx, cy = center
+    _require_wechat_in_front()
     # Always send a mouse-moved event first: Qt routes wheel events to the
     # widget it last saw the pointer over, and a pointer that merely sits
     # at the right spot (without a move event) is not enough.
