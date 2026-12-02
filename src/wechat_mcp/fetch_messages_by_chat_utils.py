@@ -609,13 +609,29 @@ def _split_parts(messages: list[ChatMessage]) -> list[ChatMessage]:
     Leave only the message itself in ``text`` and move the quote and
     WeChat's translation to their own fields. Done last: until then rows
     are matched across scrolls by the whole text of the row.
+
+    A translation is split off when the capture showed two bubbles in the
+    row. A row that was never whole in a capture (the topmost one, cut
+    off by the edge of the list) has no such evidence of its own; it is
+    split when another row of the same read has it. WeChat translates a
+    chat as a whole, so a neighbour's translation bubble says that the
+    Russian tail of this row is one too, not the sender's own words.
     """
+    unknown: list[ChatMessage] = []
+    translated = False
     for message in messages:
         if message.kind != "text" or message.sender == "SYSTEM":
             continue
         message.text, message.quote = split_quote(message.text)
-        if (message.bubbles or 0) >= 2 and (parts := split_translation(message.text)):
+        if message.bubbles is None:
+            unknown.append(message)
+        elif message.bubbles >= 2 and (parts := split_translation(message.text)):
             message.text, message.wechat_translation = parts
+            translated = True
+    if translated:
+        for message in unknown:
+            if parts := split_translation(message.text):
+                message.text, message.wechat_translation = parts
     return messages
 
 

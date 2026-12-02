@@ -257,18 +257,24 @@ def test_parts_are_split_only_on_evidence():
     rows = fm._split_parts([
         fm.ChatMessage("OTHER", glued, bubbles=2),
         fm.ChatMessage("OTHER", glued, bubbles=1),     # one bubble: the sender wrote both languages
-        fm.ChatMessage("OTHER", glued),                # never seen whole: left as it is
+        fm.ChatMessage("OTHER", "备用件 Запчасть"),      # never seen whole: split, the chat is translated
         fm.ChatMessage("OTHER", "好的 Хорошо\nQuote Bob's message: 可以吗", bubbles=2),
         fm.ChatMessage("OTHER", "File\nprice 表.pdf\n1 MB", kind="file", bubbles=2),
     ])
     assert [(m.text, m.wechat_translation, m.quote) for m in rows] == [
         ("样品已经寄出", "Образцы отправлены", None),
         (glued, None, None),
-        (glued, None, None),
+        ("备用件", "Запчасть", None),
         ("好的", "Хорошо", "Bob: 可以吗"),
         ("File\nprice 表.pdf\n1 MB", None, None),
     ]
     assert set(rows[0].to_dict()) == {"sender", "text", "kind", "sender_name", "quote", "wechat_translation"}
+
+
+def test_a_cut_off_row_is_not_split_without_a_translated_neighbour():
+    glued = "样品已经寄出 Образцы отправлены"
+    rows = fm._split_parts([fm.ChatMessage("OTHER", glued), fm.ChatMessage("OTHER", "好的", bubbles=1)])
+    assert (rows[0].text, rows[0].wechat_translation) == (glued, None)
 
 
 def test_bubble_count_survives_a_later_cut_off_sighting():
