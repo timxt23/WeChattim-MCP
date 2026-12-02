@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+import conftest
 from conftest import FakeElement, make_app, make_main_window, session_item
 
 from wechat_mcp import wechat_accessibility as wa
@@ -185,6 +186,35 @@ def test_synthetic_input_is_refused_unless_wechat_is_in_front(fake_ax, monkeypat
     monkeypatch.setattr(wa, "CGEventCreateMouseEvent", lambda source, kind, point, button: kind)
     wa.move_mouse(1.0, 2.0)
     assert posted == [wa.kCGEventMouseMoved]
+
+
+def test_nothing_is_clicked_through_a_window_that_covers_wechat(fake_ax, monkeypatch):
+    def window(pid, layer, x, y, width, height, alpha=1.0):
+        return {"kCGWindowOwnerPID": pid, "kCGWindowLayer": layer, "kCGWindowAlpha": alpha,
+                "kCGWindowBounds": {"X": x, "Y": y, "Width": width, "Height": height}}
+
+    listing = [
+        window(9, 1000, 0.0, 0.0, 1728.0, 1117.0),            # an overlay of the system: not second-guessed
+        window(8, 3, 0.0, 0.0, 1728.0, 1117.0, alpha=0.0),    # an invisible window takes no click
+        window(7, 3, 1000.0, 100.0, 440.0, 700.0),            # a panel floating over WeChat's chat list
+        window(42, 0, 990.0, 30.0, 740.0, 1030.0),            # WeChat
+    ]
+    monkeypatch.setattr(wa.Quartz, "CGWindowListCopyWindowInfo", lambda options, relative: listing)
+    monkeypatch.setattr(wa, "window_owner_at", conftest.window_owner_at)
+    monkeypatch.setattr(wa, "get_wechat_pid", lambda: 42)
+    monkeypatch.setattr(wa, "is_wechat_frontmost", lambda: True)
+    posted = []
+    monkeypatch.setattr(wa, "CGEventPost", lambda tap, event: posted.append(event))
+    monkeypatch.setattr(wa, "CGEventCreateMouseEvent", lambda source, kind, point, button: kind)
+    assert wa.window_owner_at(1100.0, 300.0) == 7 and wa.window_owner_at(1600.0, 300.0) == 42
+    assert wa.window_owner_at(100.0, 300.0) is None
+    for send in (lambda: wa.click_at(1100.0, 300.0), lambda: wa.post_scroll((1100.0, 300.0), 3),
+                 lambda: wa.long_press_element_center(FakeElement(position=(1090.0, 290.0), size=(20.0, 20.0)), 0)):
+        with pytest.raises(wa.Covered, match="covers WeChat"):
+            send()
+    assert posted == []  # WeChat is in front, and still nothing went to the panel
+    wa.click_at(1600.0, 300.0)  # beside the panel the click reaches WeChat
+    assert posted == [wa.kCGEventLeftMouseDown, wa.kCGEventLeftMouseUp]
 
 
 def test_synthetic_mouse_events_are_all_counted(monkeypatch):

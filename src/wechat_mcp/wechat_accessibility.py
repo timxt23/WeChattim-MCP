@@ -302,6 +302,55 @@ def _require_wechat_in_front() -> None:
         )
 
 
+class Covered(RuntimeError):
+    """
+    A window of another application lies over WeChat where a click or a
+    scroll was to land. Nothing was posted: it would have gone to that
+    window, and pressed whatever is there.
+    """
+
+    code = "covered"
+
+
+#: Window levels that take a click: ordinary windows, floating panels,
+#: modal panels. Above them are the menu bar, the Dock and overlays of the
+#: system and of utilities, many of which let clicks through; those are
+#: not second-guessed.
+_CLICKABLE_LAYERS = range(0, 9)
+
+
+def window_owner_at(cx: float, cy: float) -> int | None:
+    """The process whose window is topmost at this point of the screen, None when there is none."""
+    listing = Quartz.CGWindowListCopyWindowInfo(
+        Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID
+    )
+    for info in listing or []:  # front to back
+        if int(info.get(Quartz.kCGWindowLayer, 0)) not in _CLICKABLE_LAYERS:
+            continue
+        if float(info.get(Quartz.kCGWindowAlpha, 1.0)) <= 0.01:
+            continue
+        bounds = info.get(Quartz.kCGWindowBounds) or {}
+        x, y = float(bounds.get("X", 0)), float(bounds.get("Y", 0))
+        if x <= cx < x + float(bounds.get("Width", 0)) and y <= cy < y + float(bounds.get("Height", 0)):
+            return int(info.get(Quartz.kCGWindowOwnerPID, -1))
+    return None
+
+
+def _require_wechat_under(cx: float, cy: float) -> None:
+    """
+    WeChat being in front is not enough for a click to reach it: a window
+    that floats above all applications (a companion panel, a
+    picture-in-picture player) stays on top of it. Seen: such a panel over
+    the chat list took every click meant for a chat row.
+    """
+    owner = window_owner_at(cx, cy)
+    if owner is not None and owner != get_wechat_pid():
+        raise Covered(
+            "A window of another application covers WeChat where the click would land; "
+            "nothing was clicked. Move that window aside."
+        )
+
+
 def send_key_with_modifiers(keycode: int, flags: int = 0):
     _require_wechat_in_front()
     event_down = CGEventCreateKeyboardEvent(None, keycode, True)
@@ -360,6 +409,7 @@ def _post_mouse(event_type: int, cx: float, cy: float) -> None:
 
 def click_at(cx: float, cy: float) -> None:
     _require_wechat_in_front()
+    _require_wechat_under(cx, cy)
     _post_mouse(kCGEventLeftMouseDown, cx, cy)
     _post_mouse(kCGEventLeftMouseUp, cx, cy)
 
@@ -388,6 +438,7 @@ def long_press_element_center(element, hold_seconds: float = 2.2) -> None:
     cy = y + h / 2.0
 
     _require_wechat_in_front()
+    _require_wechat_under(cx, cy)
     _post_mouse(kCGEventLeftMouseDown, cx, cy)
     try:
         time.sleep(max(0.0, hold_seconds))
@@ -420,6 +471,7 @@ def post_scroll(center, delta_lines: int) -> None:
     """
     cx, cy = center
     _require_wechat_in_front()
+    _require_wechat_under(cx, cy)
     # Always send a mouse-moved event first: Qt routes wheel events to the
     # widget it last saw the pointer over, and a pointer that merely sits
     # at the right spot (without a move event) is not enough.

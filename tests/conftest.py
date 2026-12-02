@@ -67,6 +67,16 @@ def fake_copy_attribute(element, attribute, _out):
     return 0, value
 
 
+#: The real one, for the test of it: every other test gets the stand-in below.
+window_owner_at = wa.window_owner_at
+
+
+@pytest.fixture(autouse=True)
+def nothing_covers_wechat(monkeypatch):
+    """The tests click on fake elements: what windows the real screen holds is not their business."""
+    monkeypatch.setattr(wa, "window_owner_at", lambda cx, cy: None)
+
+
 @pytest.fixture
 def fake_ax(monkeypatch):
     """Route ax_get through FakeElement attributes."""
