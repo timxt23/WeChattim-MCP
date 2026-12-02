@@ -1,11 +1,11 @@
 """
 Screen capture and text recognition helpers.
 
-- ``capture_window_region`` grabs a region of the WeChat window straight
-  from the window server (``CGWindowListCreateImage``), which works even
-  when WeChat is behind other windows, so reading a chat does not need to
-  steal focus. It needs the Screen Recording permission; without it the
-  capture comes back blank and callers fall back to a screen grab.
+- ``capture_window_region`` grabs a region of the WeChat window by its
+  window id (``screencapture -l``), which works even when WeChat is
+  behind other windows, so reading a chat does not need to steal focus.
+  It needs the Screen Recording permission; without it there is no image
+  or a blank one, and callers fall back to a screen grab.
 - ``recognize_text`` runs Apple's Vision text recognition on a PIL image
   (used to read the sender name WeChat paints above bubbles in group
   chats, which is not exposed through Accessibility).
@@ -13,9 +13,12 @@ Screen capture and text recognition helpers.
 
 from __future__ import annotations
 
+import os
+import subprocess
+import tempfile
 
 import Quartz
-from PIL import Image, ImageGrab
+from PIL import Image
 
 from .logging_config import logger
 
@@ -77,22 +80,50 @@ def find_window_id(pid: int, frame: tuple[float, float, float, float] | None) ->
     return window_id
 
 
-def _cgimage_to_pil(cg_image) -> Image.Image | None:
-    if cg_image is None:
+SCREENCAPTURE = "/usr/sbin/screencapture"
+#: A capture takes about 0.1 s. Past this it is not coming.
+CAPTURE_TIMEOUT = 5.0
+
+
+def _screencapture(*what: str) -> Image.Image | None:
+    """
+    One picture from ``screencapture``: ``-l <window id>`` for a window as
+    the window server draws it, ``-R x,y,w,h`` for a part of the screen.
+    At the resolution of the display. None when there is no picture
+    within CAPTURE_TIMEOUT.
+
+    This and not ``CGWindowListCreateImage``: the old call is deprecated,
+    and on macOS 27 two processes using it at the same time (a dispatcher
+    and a window following the chat) were seen to flood ``replayd`` with
+    reconnections until every such call, from any application, hung for
+    30 seconds and returned nothing.
+
+    The picture goes through a folder only this user can read, and the
+    folder is gone before this returns.
+    """
+    try:
+        with tempfile.TemporaryDirectory(prefix="wechat-mcp-") as folder:
+            path = os.path.join(folder, "capture.bmp")
+            done = subprocess.run(
+                [SCREENCAPTURE, "-x", "-o", "-t", "bmp", *what, path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=CAPTURE_TIMEOUT,
+                check=False,
+            )
+            if done.returncode != 0:
+                logger.debug("screencapture %s failed (exit %s)", what[0], done.returncode)
+                return None
+            with Image.open(path) as image:
+                return image.convert("RGB")
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        logger.debug("screencapture %s failed: %s", what[0], type(exc).__name__)
         return None
-    width = Quartz.CGImageGetWidth(cg_image)
-    height = Quartz.CGImageGetHeight(cg_image)
-    if width == 0 or height == 0:
-        return None
-    bytes_per_row = Quartz.CGImageGetBytesPerRow(cg_image)
-    provider = Quartz.CGImageGetDataProvider(cg_image)
-    data = Quartz.CGDataProviderCopyData(provider)
-    buffer = bytes(data)
-    # WeChat windows come back as 32-bit BGRA (little-endian ARGB).
-    image = Image.frombuffer(
-        "RGBA", (width, height), buffer, "raw", "BGRA", bytes_per_row, 1
-    )
-    return image.convert("RGB")
+
+
+def screen_recording_allowed() -> bool:
+    """Whether this process may capture other applications' windows."""
+    return bool(Quartz.CGPreflightScreenCaptureAccess())
 
 
 def capture_window_region(
@@ -104,16 +135,10 @@ def capture_window_region(
     Capture ``region`` (screen coordinates, points) of the given window
     without requiring it to be frontmost. The returned image is resized
     to point dimensions so pixels map 1:1 onto Accessibility coordinates.
-    Returns None when the window server refuses (no Screen Recording
-    permission) or the capture is empty.
+    Returns None when the window cannot be captured (no Screen Recording
+    permission, a minimised window) or the capture is empty.
     """
-    cg_image = Quartz.CGWindowListCreateImage(
-        Quartz.CGRectNull,
-        Quartz.kCGWindowListOptionIncludingWindow,
-        window_id,
-        Quartz.kCGWindowImageBoundsIgnoreFraming | Quartz.kCGWindowImageNominalResolution,
-    )
-    image = _cgimage_to_pil(cg_image)
+    image = _screencapture("-l", str(int(window_id)))
     if image is None:
         return None
 
@@ -139,9 +164,15 @@ def capture_window_region(
 
 
 def capture_screen_region(region: tuple[float, float, float, float]) -> Image.Image:
-    """Screen grab fallback (requires the region to be unobscured)."""
-    x, y, w, h = region
-    return ImageGrab.grab(bbox=(int(x), int(y), int(x + w), int(y + h))).convert("RGB")
+    """
+    Screen grab fallback (requires the region to be unobscured), resized
+    to point dimensions like ``capture_window_region``.
+    """
+    x, y, w, h = (int(value) for value in region)
+    image = _screencapture("-R", f"{x},{y},{w},{h}")
+    if image is None:
+        raise RuntimeError("The screen could not be captured")
+    return image if image.size == (w, h) else image.resize((max(1, w), max(1, h)))
 
 
 def looks_blank(image: Image.Image) -> bool:

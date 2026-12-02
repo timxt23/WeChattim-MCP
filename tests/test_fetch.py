@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+from types import SimpleNamespace
+
 import pytest
 from conftest import FakeElement
 from PIL import Image, ImageDraw
@@ -418,8 +421,11 @@ def test_visible_rows_are_read_without_activating_or_scrolling(background, monke
 def test_visible_rows_need_a_capture(background, monkeypatch):
     _use(monkeypatch, [_row(0, 300, "a")])
     monkeypatch.setattr(_Capturer, "available", False)
-    with pytest.raises(RuntimeError, match="cannot be captured"):
-        fm.fetch_visible_messages()
+    # The reason names what the user can do about it: the permission, or the window.
+    for allowed, reason in ((False, "Screen Recording is not allowed"), (True, "minimised")):
+        monkeypatch.setattr(fm, "screen_recording_allowed", lambda: allowed)
+        with pytest.raises(RuntimeError, match=f"cannot be captured in the background: .*{reason}"):
+            fm.fetch_visible_messages()
     assert background["activated"] == 0
 
 
@@ -454,3 +460,52 @@ def test_find_window_id_falls_back_to_windows_off_screen(monkeypatch):
     # the window that matches the frame wins over the one that is merely visible.
     assert cap.find_window_id(7, (992.0, 33.0, 736.0, 1028.0)) == 5770
     assert cap.find_window_id(3, None) is None
+
+
+def test_window_capture_runs_screencapture_and_leaves_no_file(monkeypatch):
+    seen = {}
+
+    def run(command, **options):
+        seen["command"], seen["timeout"] = command, options.get("timeout")
+        Image.new("RGB", (200, 100), (10, 20, 30)).save(command[-1])
+        return SimpleNamespace(returncode=0, stderr=b"")
+
+    monkeypatch.setattr(cap.subprocess, "run", run)
+    image = cap.capture_window_region(5770, (100.0, 50.0, 100.0, 50.0), (150.0, 60.0, 40.0, 30.0))
+    assert image.size == (40, 30)  # a 2x capture comes back in points
+    assert seen["command"][0] == cap.SCREENCAPTURE and seen["command"][-3:-1] == ["-l", "5770"]
+    assert seen["timeout"] == cap.CAPTURE_TIMEOUT
+    assert not os.path.exists(seen["command"][-1])
+
+
+def test_screen_grab_uses_the_same_guarded_call(monkeypatch):
+    seen = {}
+
+    def run(command, **options):
+        seen["command"], seen["timeout"] = command, options.get("timeout")
+        Image.new("RGB", (80, 60), (10, 20, 30)).save(command[-1])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(cap.subprocess, "run", run)
+    assert cap.capture_screen_region((10.0, 20.0, 40.0, 30.0)).size == (40, 30)
+    assert seen["command"][-3:-1] == ["-R", "10,20,40,30"] and seen["timeout"] == cap.CAPTURE_TIMEOUT
+    monkeypatch.setattr(cap.subprocess, "run", lambda command, **options: SimpleNamespace(returncode=1))
+    with pytest.raises(RuntimeError, match="could not be captured"):
+        cap.capture_screen_region((10.0, 20.0, 40.0, 30.0))
+
+
+def test_window_capture_is_none_when_screencapture_fails_or_hangs(monkeypatch):
+    paths = []
+
+    def refused(command, **options):
+        paths.append(command[-1])
+        return SimpleNamespace(returncode=1, stderr=b"could not create image from window")
+
+    def hung(command, **options):
+        paths.append(command[-1])
+        raise cap.subprocess.TimeoutExpired(command, options.get("timeout"))
+
+    for run in (refused, hung):
+        monkeypatch.setattr(cap.subprocess, "run", run)
+        assert cap.capture_window_region(5770, (0.0, 0.0, 100.0, 50.0), (0.0, 0.0, 40.0, 30.0)) is None
+    assert paths and not any(os.path.exists(path) for path in paths)

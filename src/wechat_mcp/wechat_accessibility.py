@@ -143,26 +143,61 @@ def ax_get(element, attribute):
     return value
 
 
+#: Limits of one walk of the AX tree. WeChat's own tree is a few hundred
+#: elements (289 with a chat open, WeChat 4.1.15) and about twenty levels
+#: deep. A view embedded in the window (an article, a mini program) can be
+#: far larger and deeper, or list an ancestor among its children.
+DFS_MAX_DEPTH = 80
+DFS_MAX_ELEMENTS = 5000
+
+
+class AXTreeTooLarge(RuntimeError):
+    """
+    A walk of the AX tree was stopped at DFS_MAX_ELEMENTS. Raised rather
+    than answered with "not found": callers act on an element being
+    absent (switch tabs, treat the chat as a private one), and "did not
+    look everywhere" must not read as "is not there".
+    """
+
+
+def iter_tree(root):
+    """
+    Every element under ``root``, parents before children and children in
+    order. An element is visited once however often the tree lists it,
+    and nothing below DFS_MAX_DEPTH is looked at.
+    """
+    if root is None:
+        return
+    stack = [(root, 0)]
+    visited = set()
+    while stack:
+        element, depth = stack.pop()
+        if element in visited:
+            continue
+        if len(visited) >= DFS_MAX_ELEMENTS:
+            raise AXTreeTooLarge(
+                f"The WeChat window has more than {DFS_MAX_ELEMENTS} interface elements "
+                "(a page embedded in it?); the search was stopped"
+            )
+        visited.add(element)
+        yield element
+        if depth < DFS_MAX_DEPTH:
+            children = ax_get(element, kAXChildrenAttribute) or []
+            stack.extend((child, depth + 1) for child in reversed(list(children)))
+
+
 def dfs(element, predicate: Callable[[Any, Any, Any, Any], bool]):
     """
-    Depth-first search of the AX tree rooted at ``element``. The predicate
-    receives ``(element, role, title, identifier)``.
+    The first element of the AX tree rooted at ``element`` that the
+    predicate accepts, None when there is none. The predicate receives
+    ``(element, role, title, identifier)``.
     """
-    if element is None:
-        return None
-
-    role = ax_get(element, kAXRoleAttribute)
-    title = ax_get(element, kAXTitleAttribute)
-    identifier = ax_get(element, kAXIdentifierAttribute)
-
-    if predicate(element, role, title, identifier):
-        return element
-
-    children = ax_get(element, kAXChildrenAttribute) or []
-    for child in children:
-        found = dfs(child, predicate)
-        if found is not None:
-            return found
+    for current in iter_tree(element):
+        role = ax_get(current, kAXRoleAttribute)
+        title = ax_get(current, kAXTitleAttribute)
+        identifier = ax_get(current, kAXIdentifierAttribute)
+        if predicate(current, role, title, identifier):
+            return current
     return None
 
 
@@ -1116,28 +1151,23 @@ def _collect_search_entries(search_list) -> list[SearchEntry]:
     """
     entries: list[SearchEntry] = []
 
-    def walk(el):
-        role = ax_get(el, kAXRoleAttribute)
-        if role == kAXStaticTextRole:
-            text_obj = element_text(el)
-            if isinstance(text_obj, str):
-                point = axvalue_to_point(ax_get(el, kAXPositionAttribute))
-                y = point[1] if point is not None else 0.0
-                identifier = ax_get(el, kAXIdentifierAttribute)
-                entries.append(
-                    SearchEntry(
-                        element=el,
-                        text=text_obj.strip(),
-                        y=float(y),
-                        identifier=identifier if isinstance(identifier, str) else "",
-                    )
-                )
+    for el in iter_tree(search_list):
+        if ax_get(el, kAXRoleAttribute) != kAXStaticTextRole:
+            continue
+        text_obj = element_text(el)
+        if not isinstance(text_obj, str):
+            continue
+        point = axvalue_to_point(ax_get(el, kAXPositionAttribute))
+        identifier = ax_get(el, kAXIdentifierAttribute)
+        entries.append(
+            SearchEntry(
+                element=el,
+                text=text_obj.strip(),
+                y=float(point[1]) if point is not None else 0.0,
+                identifier=identifier if isinstance(identifier, str) else "",
+            )
+        )
 
-        children = ax_get(el, kAXChildrenAttribute) or []
-        for child in children:
-            walk(child)
-
-    walk(search_list)
     entries.sort(key=lambda e: e.y)
     return entries
 

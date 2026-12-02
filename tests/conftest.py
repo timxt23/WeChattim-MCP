@@ -5,15 +5,21 @@ exercised without WeChat, Accessibility permissions or a display.
 
 from __future__ import annotations
 
+import os
+import tempfile
 from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
 
-from wechat_mcp import wechat_accessibility as wa
+# Before wechat_mcp is imported: the errors the tests provoke belong in a
+# throwaway log, not in the user's own, where they read as real failures.
+os.environ["WECHAT_MCP_LOG_DIR"] = tempfile.mkdtemp(prefix="wechat-mcp-tests-")
+
+from wechat_mcp import wechat_accessibility as wa  # noqa: E402
 
 
-@dataclass
+@dataclass(eq=False)  # identity, like a real AX element: the tree walk keeps a set of them
 class FakeElement:
     role: str = "AXGroup"
     title: str | None = None

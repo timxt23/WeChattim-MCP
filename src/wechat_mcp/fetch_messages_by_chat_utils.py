@@ -22,6 +22,7 @@ from .capture import (
     capture_window_region,
     find_window_id,
     looks_blank,
+    screen_recording_allowed,
     recognize_text,
 )
 from .logging_config import logger
@@ -940,9 +941,11 @@ def fetch_visible_messages() -> tuple[str | None, list[ChatMessage]]:
             msg_list, capturer, is_group_chat(ax_app), chat_name, allow_activate=False
         )
     except CaptureUnavailable as exc:
-        raise RuntimeError(
-            "The WeChat window cannot be captured in the background: it is minimised "
-            "or Screen Recording is not allowed"
-        ) from exc
+        reason = (
+            "it is minimised, or the capture did not arrive in time"
+            if screen_recording_allowed()
+            else "Screen Recording is not allowed for this application"
+        )
+        raise RuntimeError(f"The WeChat window cannot be captured in the background: {reason}") from exc
     logger.info("Read %d visible rows without activating WeChat", len(visible))
     return chat_name, _split_parts(visible)

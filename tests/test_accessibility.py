@@ -327,3 +327,43 @@ def test_open_chat_returns_candidates_when_no_exact_match(fake_ax, monkeypatch):
     )
     result = wa.open_chat_for_contact("Alice")
     assert result["candidates"]["contacts"] == ["Alice B"]
+
+
+def test_dfs_visits_parents_first_and_children_in_order(fake_ax):
+    tree = FakeElement(identifier="root", children=[
+        FakeElement(identifier="a", children=[FakeElement(identifier="a1"), FakeElement(identifier="a2")]),
+        FakeElement(identifier="b"),
+    ])
+    order = []
+    wa.dfs(tree, lambda el, role, title, identifier: order.append(identifier))
+    assert order == ["root", "a", "a1", "a2", "b"]
+
+
+def test_dfs_ends_on_a_tree_that_lists_an_ancestor_as_a_child(fake_ax):
+    # Seen with a view embedded in the WeChat window: the recursive search
+    # ran out of stack on every read, for as long as that view was shown.
+    root = FakeElement(identifier="root")
+    root.children = [FakeElement(identifier="loop", children=[root]), FakeElement(identifier="target")]
+    assert [el.identifier for el in wa.iter_tree(root)] == ["root", "loop", "target"]  # each element once
+    assert wa.find_by_identifier(root, "missing") is None
+    assert wa.find_by_identifier(root, "target").identifier == "target"
+
+
+def test_a_tree_too_large_to_search_is_an_error_not_an_absent_element(fake_ax, monkeypatch):
+    monkeypatch.setattr(wa, "DFS_MAX_ELEMENTS", 50)
+    root = FakeElement(identifier="root", children=[FakeElement() for _ in range(60)] + [FakeElement(identifier="x")])
+    assert wa.find_by_identifier(root, "root") is root  # found before the limit: no error
+    with pytest.raises(wa.AXTreeTooLarge):
+        wa.find_by_identifier(root, "x")
+
+
+def test_dfs_survives_a_tree_deeper_than_the_interpreter_stack(fake_ax):
+    root = leaf = FakeElement(identifier="root")
+    for _ in range(3000):
+        child = FakeElement()
+        leaf.children = [child]
+        leaf = child
+    side = FakeElement(identifier="side")
+    root.children.append(side)
+    assert wa.find_by_identifier(root, "side") is side
+    assert wa.find_by_identifier(root, "missing") is None
