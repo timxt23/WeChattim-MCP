@@ -184,6 +184,101 @@ def test_preview_matches_text():
 
 
 # ---------------------------------------------------------------------------
+# Quotes and WeChat's built-in translation
+# ---------------------------------------------------------------------------
+
+
+def _bubbles(img, sender="OTHER", top=0, height=None):
+    height = img.height if height is None else height
+    return fm.count_bubbles(img, LIST_ORIGIN, (0, top), (REAL_W, height), sender, DARK)
+
+
+def test_bubbles_in_a_row_are_counted():
+    plain = _real(60)
+    _bubble(plain, (70, 8, 200, 45), GREY)
+    assert _bubbles(plain) == 1
+    translated = _real(140)
+    _bubble(translated, (70, 8, 163, 45), GREY)
+    _bubble(translated, (70, 49, 236, 128), GREY)     # "Translated by WeChat" block, 4 points below
+    assert _bubbles(translated) == 2
+    own = _real(140)
+    _bubble(own, (300, 8, 360, 45), GREEN)
+    _bubble(own, (250, 49, 360, 128), GREEN)
+    assert _bubbles(own, "ME") == 2
+    assert _bubbles(own) == 0                          # nothing on the incoming side
+
+
+def test_text_around_a_bubble_is_not_a_bubble():
+    img = _real(120)
+    draw = ImageDraw.Draw(img)
+    for y in range(4, 16, 3):                          # sender name above the bubble in a group chat
+        draw.line((70, y, 150, y), fill=(140, 140, 140))
+    _bubble(img, (70, 30, 300, 70), GREY)
+    draw.line((70, 80, 70, 110), fill=(90, 90, 90))    # the bar of a quote under the bubble
+    for y in range(84, 108, 3):
+        draw.line((82, y, 260, y), fill=(140, 140, 140))
+    assert _bubbles(img) == 1
+
+
+def test_bubbles_are_unknown_for_a_row_not_whole_in_the_capture():
+    img = _real(100)
+    _bubble(img, (70, 0, 236, 90), GREY)
+    assert _bubbles(img, top=-40, height=140) is None  # the first bubble may be above the viewport
+    assert _bubbles(img, top=20, height=140) is None
+    assert _bubbles(img, "UNKNOWN") is None
+
+
+def test_translation_is_split_from_the_message():
+    split = fm.split_translation
+    assert split("你好，样品已经寄出 Здравствуйте, образцы отправлены") == (
+        "你好，样品已经寄出", "Здравствуйте, образцы отправлены")
+    # A number or a model code stays with the side it was written on.
+    assert split("价格是700 Цена 700") == ("价格是700", "Цена 700")
+    assert split("型号 AB-10 Модель AB-10") == ("型号 AB-10", "Модель AB-10")
+    assert split("交货期 5 天 Срок 5 дней") == ("交货期 5 天", "Срок 5 дней")
+    assert split("好的 ok Хорошо, ok") == ("好的 ok", "Хорошо, ok")
+    assert split("第一行 \n第二行 Первая строка\nВторая строка ") == (
+        "第一行 \n第二行", "Первая строка\nВторая строка")
+    # One language, or two mixed throughout: not a message and its translation.
+    assert split("Когда будет готов образец?") is None
+    assert split("好的没问题") is None
+    assert split("你好Иван，报价是500 Здравствуйте, Иван") is None
+
+
+def test_quote_is_split_from_the_message():
+    assert fm.split_quote("好的\nQuote Alice's message: 价格多少") == ("好的", "Alice: 价格多少")
+    assert fm.split_quote("ok\nQuote 's message: Quoted content does not exist.") == (
+        "ok", "Quoted content does not exist.")
+    assert fm.split_quote("Quote of the day") == ("Quote of the day", None)
+
+
+def test_parts_are_split_only_on_evidence():
+    glued = "样品已经寄出 Образцы отправлены"
+    rows = fm._split_parts([
+        fm.ChatMessage("OTHER", glued, bubbles=2),
+        fm.ChatMessage("OTHER", glued, bubbles=1),     # one bubble: the sender wrote both languages
+        fm.ChatMessage("OTHER", glued),                # never seen whole: left as it is
+        fm.ChatMessage("OTHER", "好的 Хорошо\nQuote Bob's message: 可以吗", bubbles=2),
+        fm.ChatMessage("OTHER", "File\nprice 表.pdf\n1 MB", kind="file", bubbles=2),
+    ])
+    assert [(m.text, m.wechat_translation, m.quote) for m in rows] == [
+        ("样品已经寄出", "Образцы отправлены", None),
+        (glued, None, None),
+        (glued, None, None),
+        ("好的", "Хорошо", "Bob: 可以吗"),
+        ("File\nprice 表.pdf\n1 MB", None, None),
+    ]
+    assert set(rows[0].to_dict()) == {"sender", "text", "kind", "sender_name", "quote", "wechat_translation"}
+
+
+def test_bubble_count_survives_a_later_cut_off_sighting():
+    known = [fm.ChatMessage("OTHER", "a"), fm.ChatMessage("OTHER", "b", by_avatar=True, bubbles=2)]
+    visible = [fm.ChatMessage("OTHER", "a", by_avatar=True, bubbles=2), fm.ChatMessage("OTHER", "b")]
+    fm._merge_older(visible, known)
+    assert [m.bubbles for m in known] == [2, 2]
+
+
+# ---------------------------------------------------------------------------
 # Background reading
 # ---------------------------------------------------------------------------
 
@@ -300,7 +395,26 @@ def test_long_chat_needing_history_takes_the_foreground(background, monkeypatch)
     _use(monkeypatch, [_row(0, 300, "a"), _row(300, 300, "b")])
     background["preview"] = True
     fm.fetch_recent_messages(last_n=10, max_scrolls=1)
-    assert background["activated"] == 1 and background["scrolled"] >= 1
+    # To the bottom, one step up, and back to the newest message at the end.
+    assert background["activated"] == 1 and background["scrolled"] == 3
+
+
+def test_visible_rows_are_read_without_activating_or_scrolling(background, monkeypatch):
+    # A long chat scrolled somewhere in the middle: fetch would have to scroll.
+    _use(monkeypatch, [_row(0, 300, "a"), _row(300, 300, "b\nQuote Bob's message: c")])
+    chat, rows = fm.fetch_visible_messages()
+    assert chat == "Alice"
+    assert [(m.text, m.quote) for m in rows] == [("a", None), ("b", "Bob: c")]
+    assert background["activated"] == 0 and background["scrolled"] == 0
+    assert _Capturer.last.calls == [False]
+
+
+def test_visible_rows_need_a_capture(background, monkeypatch):
+    _use(monkeypatch, [_row(0, 300, "a")])
+    monkeypatch.setattr(_Capturer, "available", False)
+    with pytest.raises(RuntimeError, match="cannot be captured"):
+        fm.fetch_visible_messages()
+    assert background["activated"] == 0
 
 
 def test_background_read_falls_back_when_the_window_cannot_be_captured(background, monkeypatch):

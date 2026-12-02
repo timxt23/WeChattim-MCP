@@ -26,6 +26,15 @@ def test_render_messages_text():
     assert "[me] [file] File | report.pdf" in out
 
 
+def test_render_quote_translation_and_visible_rows():
+    row = {"sender": "OTHER", "text": "好的", "kind": "text", "sender_name": "Bob",
+           "quote": "me: 可以吗", "wechat_translation": "Хорошо"}
+    out = cli._render_text("visible", {"chat_name": "Bob", "messages": [row], "warnings": ["w"]})
+    assert out.splitlines() == ["# Bob", "[Bob] 好的", "    quote: me: 可以吗",
+                                "    WeChat translation: Хорошо", "! w"]
+    assert cli._render_text("visible", {"error": "no window"}).startswith("ERROR: no window")
+
+
 def test_render_chats_and_errors():
     out = cli._render_text(
         "chats",

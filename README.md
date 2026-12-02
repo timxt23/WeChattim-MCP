@@ -124,7 +124,7 @@ wechat-mcp --check
 
 ### Available MCP Tools
 
-- **`fetch_messages_by_chat`** - Get recent messages from a chat (`sender`, `sender_name`, `kind`, `text`)
+- **`fetch_messages_by_chat`** - Get recent messages from a chat (`sender`, `sender_name`, `kind`, `text`, `quote`, `wechat_translation`)
 - **`draft_reply`** - Put a reply into a chat's input box without sending (refuses if a different chat is open or the box already holds text)
 - **`open_chat`** - Open a chat by exact name
 - **`list_chats`** - List sidebar chats with preview, time and mute state

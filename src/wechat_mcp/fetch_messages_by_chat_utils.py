@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
 from collections import Counter
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
+from itertools import permutations
 from typing import Any, Literal
 
 from ApplicationServices import (
@@ -349,6 +352,54 @@ def classify_sender_detail(
     return "UNKNOWN", False
 
 
+#: Columns every bubble of a side covers: distances from the left edge for
+#: incoming rows and from the right edge for own rows.
+BUBBLE_COLUMNS_LEFT = (72, 100)
+BUBBLE_COLUMNS_RIGHT = (104, 76)
+#: The shortest bubble is 37 points tall. The sender name above a bubble in
+#: a group chat and a quote under it are text, not a filled shape.
+BUBBLE_MIN_HEIGHT = 24
+
+
+def count_bubbles(
+    image,
+    list_origin,
+    message_pos,
+    message_size,
+    sender: SenderLabel,
+    background: tuple[int, int, int],
+) -> int | None:
+    """
+    How many bubbles a row holds, or None when that cannot be told: the row
+    is not whole in the capture or its side is unknown.
+
+    WeChat shows its built-in translation as a second bubble under the
+    message, while the row text has the two glued together. The capture is
+    the only evidence that a translation is there.
+    """
+    top = round(message_pos[1] - list_origin[1])
+    bottom = round(top + message_size[1])
+    if top < 0 or bottom > image.height or sender not in ("ME", "OTHER"):
+        return None
+    if sender == "OTHER":
+        left, right = BUBBLE_COLUMNS_LEFT
+    else:
+        left, right = (image.width - edge for edge in BUBBLE_COLUMNS_RIGHT)
+    if left < 0 or right > image.width or bottom <= top:
+        return None
+    mask = _foreground_mask(image.crop((left, top, right, bottom)), background)
+    # One value per line: the share of the strip that is not background.
+    filled = [value >= 230 for value in mask.resize((1, mask.height), Image.BOX).tobytes()]
+    count = run = 0
+    for line in [*filled, False]:
+        if line:
+            run += 1
+            continue
+        count += run >= BUBBLE_MIN_HEIGHT
+        run = 0
+    return count
+
+
 # ---------------------------------------------------------------------------
 # Message kinds and sender names
 # ---------------------------------------------------------------------------
@@ -451,14 +502,121 @@ class ChatMessage:
     text: str
     kind: MessageKind = "text"
     sender_name: str | None = None
+    #: The message this one replies to, as "Name: text".
+    quote: str | None = field(default=None, compare=False)
+    #: WeChat's own translation shown under the message, when it is there.
+    wechat_translation: str | None = field(default=None, compare=False)
     #: The avatar was visible when the sender was decided. Internal: a row
     #: first seen cut off by the viewport is re-labelled when seen whole.
     by_avatar: bool = field(default=False, compare=False, repr=False)
+    #: Bubbles counted in the row, None while the row was never seen whole.
+    #: Internal, as above.
+    bubbles: int | None = field(default=None, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data.pop("by_avatar")
+        data.pop("bubbles")
         return data
+
+
+# The row text is everything the row shows, glued together:
+#   "<message> <WeChat translation>\nQuote <name>'s message: <quoted text>"
+_QUOTE_RE = re.compile(r"\A(?P<body>.*)\nQuote (?P<name>[^\n]*?)'s message: (?P<quoted>.*)\Z", re.DOTALL)
+_TOKEN_RE = re.compile(r"[^\W_]+")
+#: Share of letters allowed on the wrong side of the split: a name left in
+#: the other alphabet, not a second language.
+_STRAY_LETTERS = 0.25
+
+
+@lru_cache(maxsize=4096)
+def _script(char: str) -> str | None:
+    """Writing system of a letter ("CJK", "CYRILLIC", "LATIN", ...), None for anything else."""
+    if not char.isalpha():
+        return None
+    return unicodedata.name(char, "").split(" ")[0] or None
+
+
+def split_quote(text: str) -> tuple[str, str | None]:
+    """Separate the message from the message it replies to."""
+    match = _QUOTE_RE.match(text)
+    if not match:
+        return text, None
+    name, quoted = match["name"].strip(), match["quoted"].strip()
+    return match["body"], f"{name}: {quoted}" if name else quoted
+
+
+def split_translation(text: str) -> tuple[str, str] | None:
+    """
+    Split "<message> <translation>" where the two are in different writing
+    systems, or return None when the text does not look like such a pair.
+
+    The joint is one of the spaces. The best one leaves the letters of one
+    writing system before it and of another after it. Numbers and words in
+    a third alphabet (a model code in a Chinese message translated into
+    Russian) may sit on either side of several equally good spaces; a
+    translation repeats them, so the space that divides them evenly wins,
+    and of those the last one, which keeps a doubtful token with the
+    message rather than drop it from there.
+    """
+    scripts = [_script(char) for char in text]
+    present = {script for script in scripts if script}
+    best_score = 0
+    best_pair: tuple[str, str] = ("", "")
+    joints: list[int] = []
+    for pair in permutations(sorted(present), 2):
+        source, target = pair
+        total_source, total_target = scripts.count(source), scripts.count(target)
+        seen_source = seen_target = 0
+        for index, char in enumerate(text):
+            if char == " ":
+                stray_left, stray_right = seen_target, total_source - seen_source
+                kept_left, kept_right = seen_source, total_target - seen_target
+                score = kept_left + kept_right - stray_left - stray_right
+                if (
+                    kept_left
+                    and kept_right
+                    and stray_left <= (kept_left + stray_left) * _STRAY_LETTERS
+                    and stray_right <= (kept_right + stray_right) * _STRAY_LETTERS
+                ):
+                    if score > best_score:
+                        best_score, best_pair, joints = score, pair, []
+                    if score == best_score and pair == best_pair:
+                        joints.append(index)
+            seen_source += scripts[index] == source
+            seen_target += scripts[index] == target
+    if not joints:
+        return None
+
+    def neutral(part: str) -> Counter:
+        return Counter(
+            token.casefold()
+            for token in _TOKEN_RE.findall(part)
+            if not any(_script(char) in best_pair for char in token)
+        )
+
+    def imbalance(index: int) -> int:
+        left, right = neutral(text[:index]), neutral(text[index + 1 :])
+        return sum(((left - right) + (right - left)).values())
+
+    joint = min(reversed(joints), key=imbalance) if len(joints) > 1 else joints[0]
+    message, translation = text[:joint].rstrip(), text[joint + 1 :].strip()
+    return (message, translation) if message and translation else None
+
+
+def _split_parts(messages: list[ChatMessage]) -> list[ChatMessage]:
+    """
+    Leave only the message itself in ``text`` and move the quote and
+    WeChat's translation to their own fields. Done last: until then rows
+    are matched across scrolls by the whole text of the row.
+    """
+    for message in messages:
+        if message.kind != "text" or message.sender == "SYSTEM":
+            continue
+        message.text, message.quote = split_quote(message.text)
+        if (message.bubbles or 0) >= 2 and (parts := split_translation(message.text)):
+            message.text, message.wechat_translation = parts
+    return messages
 
 
 def _collect_visible_messages(
@@ -491,9 +649,11 @@ def _collect_visible_messages(
         sender: SenderLabel = "UNKNOWN"
         sender_name: str | None = None
         by_avatar = False
+        bubbles: int | None = None
         if frame is not None:
             pos, size = (frame[0], frame[1]), (frame[2], frame[3])
             sender, by_avatar = classify_sender_detail(image, list_origin, pos, size, background)
+            bubbles = count_bubbles(image, list_origin, pos, size, sender, background)
             if sender == "OTHER":
                 if group_chat:
                     sender_name = read_group_sender_name(image, list_origin, pos, size)
@@ -506,6 +666,7 @@ def _collect_visible_messages(
                 kind=message_kind(str(text), sender),
                 sender_name=sender_name,
                 by_avatar=by_avatar,
+                bubbles=bubbles,
             )
         )
     return visible
@@ -520,6 +681,8 @@ def _merge_older(visible: list[ChatMessage], messages: list[ChatMessage]) -> lis
     Rows in the overlap are being seen again after scrolling. When the
     earlier sighting had no avatar in view (the row was cut off by the top
     of the list) and this one has, ``messages`` takes the row from this one.
+    The bubble count, known only for a row seen whole, is carried over
+    whichever sighting has it.
     """
     visible_texts = [m.text for m in visible]
     known_texts = [m.text for m in messages]
@@ -533,8 +696,13 @@ def _merge_older(visible: list[ChatMessage], messages: list[ChatMessage]) -> lis
     )
     older = visible[: len(visible) - overlap]
     for index, seen in enumerate(visible[len(older) :]):
-        if seen.by_avatar and not messages[index].by_avatar:
+        known = messages[index]
+        if seen.bubbles is None:
+            seen.bubbles = known.bubbles
+        if seen.by_avatar and not known.by_avatar:
             messages[index] = seen
+        elif known.bubbles is None:
+            known.bubbles = seen.bubbles
     return older
 
 
@@ -671,6 +839,9 @@ def fetch_recent_messages(
     - Bubbles are classified as ME/OTHER/UNKNOWN from a capture of the
       window; timestamps / notices are marked SYSTEM. In group chats the
       sender name above incoming bubbles is recovered with OCR.
+    - A quoted message and WeChat's built-in translation, which the row
+      text carries glued to the message, go to ``quote`` and
+      ``wechat_translation``; ``text`` is the message alone.
     """
     ax_app = get_wechat_ax_app(activate=False)
     msg_list = get_messages_list(ax_app)
@@ -686,7 +857,7 @@ def fetch_recent_messages(
                 len(rows),
                 last_n,
             )
-            return rows
+            return _split_parts(rows)
 
     activate_wechat()
     center = get_list_center(msg_list)
@@ -723,10 +894,39 @@ def fetch_recent_messages(
             break
 
     messages = messages[-last_n:]
+    if scrolls:
+        # Leave the chat at its newest message, not somewhere in its history.
+        scroll_to_bottom(msg_list, center)
 
     logger.info(
         "Fetched %d rows from current chat (requested last_n=%d)",
         len(messages),
         last_n,
     )
-    return messages
+    return _split_parts(messages)
+
+
+def fetch_visible_messages() -> tuple[str | None, list[ChatMessage]]:
+    """
+    The name of the open chat and the rows rendered in it right now.
+
+    Never brings WeChat to the front and never scrolls, so it can run
+    while the user is reading that chat or working elsewhere. The price is
+    that the rows are whatever is on screen: not necessarily the newest,
+    and the topmost may be cut off, with an uncertain sender.
+    """
+    ax_app = get_wechat_ax_app(activate=False)
+    msg_list = get_messages_list(ax_app)
+    chat_name = get_current_chat_name(ax_app)
+    capturer = MessageAreaCapturer(ax_app, msg_list)
+    try:
+        visible = _collect_visible_messages(
+            msg_list, capturer, is_group_chat(ax_app), chat_name, allow_activate=False
+        )
+    except CaptureUnavailable as exc:
+        raise RuntimeError(
+            "The WeChat window cannot be captured in the background: it is minimised "
+            "or Screen Recording is not allowed"
+        ) from exc
+    logger.info("Read %d visible rows without activating WeChat", len(visible))
+    return chat_name, _split_parts(visible)

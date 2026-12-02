@@ -59,10 +59,17 @@ def _render_text(command: str, result: Any) -> str:
             text = row.get("text", "").replace("\n", " | ")
             suffix = f" [{kind}]" if kind not in ("text",) else ""
             lines.append(f"[{who}]{suffix} {text}")
+            for label, key in (("quote", "quote"), ("WeChat translation", "wechat_translation")):
+                if row.get(key):
+                    lines.append("    {}: {}".format(label, row[key].replace("\n", " | ")))
         return "\n".join(lines)
 
     if not isinstance(result, dict):
         return str(result)
+
+    if command == "visible" and not result.get("error"):
+        lines = [f"# {result.get('chat_name')}", _render_text("fetch", result.get("messages", []))]
+        return "\n".join(lines + [f"! {w}" for w in result.get("warnings", [])])
 
     if command == "chats":
         for chat in result.get("chats", []):
@@ -121,6 +128,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-scroll", action="store_true", help="only rows currently on screen")
 
     sub.add_parser("current", help="name of the open chat")
+    sub.add_parser("visible", help="rows of the open chat that are on screen, without activating WeChat")
     sub.add_parser("check", help="WeChat version / UI compatibility report")
 
     return parser
@@ -150,6 +158,8 @@ def run(argv: list[str] | None = None) -> int:
         from .wechat_accessibility import get_current_chat_name, get_wechat_ax_app
 
         result = {"current_chat": get_current_chat_name(get_wechat_ax_app(activate=False))}
+    elif args.command == "visible":
+        result = server.read_open_chat()
     elif args.command == "check":
         result = server.check_wechat_compatibility(refresh=True)
     else:  # pragma: no cover

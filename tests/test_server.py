@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from wechat_mcp import mcp_server
 
 
@@ -71,6 +73,24 @@ def test_server_exposes_no_way_to_send_or_reach_beyond_chats():
     }
     for gone in ("reply_to_messages_by_chat", "add_contact_by_wechat_id", "publish_moment_without_media"):
         assert not hasattr(mcp_server, gone)
+
+
+def test_read_open_chat_does_not_take_the_foreground(monkeypatch):
+    # No ui_session: nothing to wait for and nothing to give back.
+    monkeypatch.setattr(mcp_server, "wait_for_user_idle", lambda: pytest.fail("waited"))
+    monkeypatch.setattr(mcp_server, "version_warnings", lambda: [])
+    monkeypatch.setattr(
+        mcp_server, "fetch_visible_messages", lambda: ("Alice", [mcp_server.ChatMessage("OTHER", "hi")])
+    )
+    result = mcp_server.read_open_chat()
+    assert result["chat_name"] == "Alice" and result["messages"][0]["text"] == "hi"
+
+    def broken():
+        raise RuntimeError("no window")
+
+    monkeypatch.setattr(mcp_server, "fetch_visible_messages", broken)
+    monkeypatch.setattr(mcp_server, "failure_context", lambda exc: {})
+    assert mcp_server.read_open_chat()["error"] == "no window"
 
 
 def test_ui_session_waits_for_idle_when_user_is_in_wechat(monkeypatch):
